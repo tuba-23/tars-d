@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>T.A.R.S-D | AI Assistant</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;700&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
+</head>
+
+<body>
+
+    <!-- Floating Avatar -->
+    <div class="avatar-container" id="avatarContainer">
+        <div class="avatar-orb" id="avatarOrb">
+            <div class="avatar-ring"></div>
+            <div class="avatar-ring r2"></div>
+            <span class="avatar-emoji" id="avatarEmoji">🤖</span>
+        </div>
+        <div class="avatar-label">T.A.R.S-D</div>
+    </div>
+
+    <!-- Dashboard Panel -->
+    <div class="dashboard-panel" id="dashboardPanel">
+        <div class="dash-header">
+            <span>📊 Dashboard</span>
+            <button class="dash-close" onclick="toggleDashboard()">✕</button>
+        </div>
+        <div class="dash-grid">
+            <div class="dash-card">
+                <div class="dash-num" id="dashTotal">0</div>
+                <div class="dash-label">Active Tasks</div>
+            </div>
+            <div class="dash-card">
+                <div class="dash-num" id="dashDone">0</div>
+                <div class="dash-label">Completed</div>
+            </div>
+            <div class="dash-card">
+                <div class="dash-num" id="dashReminders">0</div>
+                <div class="dash-label">Reminders Set</div>
+            </div>
+            <div class="dash-card" id="dashFocusCard">
+                <div class="dash-num" id="dashFocus">OFF</div>
+                <div class="dash-label">Focus Mode</div>
+            </div>
+        </div>
+        <div class="dash-tip" id="dashTip">💡 Say "plan my day" to get a personalized schedule!</div>
+    </div>
+
+    <!-- Notification Toast Area -->
+    <div class="toast-area" id="toastArea"></div>
+
+    <!-- Sticker Overlay -->
+    <div class="sticker-overlay" id="stickerOverlay"></div>
+
+<!-- Wakeword Controls -->
+    <div class="wakeword-bar">
+        <div class="wakeword-title">Wakeword</div>
+        <div class="wakeword-status" id="wakewordStatus">OFF</div>
+        <button class="wakeword-toggle" id="wakewordToggleBtn" onclick="toggleWakeword()">Enable</button>
+    </div>
+
+    <!-- Main Glass Container -->
+    <div class="glass-container">
+        <header>
+            <div class="header-top">
+                <h1>T.A.R.S-D</h1>
+                <div class="header-actions">
+                    <button class="header-btn" onclick="toggleDashboard()" title="Dashboard">📊</button>
+                    <button class="header-btn" id="focusBtn" onclick="sendUserMessage('focus mode')" title="Focus Mode">🎯</button>
+                </div>
+            </div>
+            <p>Advanced AI Assistant</p>
+            <div class="status-bar">
+                <span class="status-dot" id="statusDot"></span>
+                <span id="connectionStatus">Online</span>
+            </div>
+        </header>
+
+        <!-- Quick Suggestions Bar -->
+        <div class="suggestions-bar">
+            <button class="chip" onclick="sendUserMessage('tell me a joke')">😄 Joke</button>
+            <button class="chip" onclick="sendUserMessage('plan my day')">📅 Plan Day</button>
+            <button class="chip" onclick="sendUserMessage('smart tip')">💡 Tip</button>
+            <button class="chip" onclick="sendUserMessage('riddle')">🧩 Riddle</button>
+            <button class="chip" onclick="sendUserMessage('im bored')">😴 Bored?</button>
+            <button class="chip" onclick="sendUserMessage('take a break')">☕ Break</button>
+        </div>
+
+        <!-- Chat Box -->
+        <div class="chat-box" id="chatBox">
+            <div class="msg jarvis">
+                System online. Welcome to <strong>T.A.R.S.-D</strong>. How may I assist you today?
+            </div>
+        </div>
+
+        <!-- Tasks UI Panel (shown on "show tasks") -->
+        <div class="tasks-panel" id="tasksPanel" style="display:none;">
+            <div class="tasks-header">
+                <span>📋 Your Tasks</span>
+                <button class="tasks-close" onclick="document.getElementById('tasksPanel').style.display='none'">✕</button>
+            </div>
+            <ul class="tasks-list" id="tasksList"></ul>
+        </div>
+
+        <!-- Controls -->
+        <div class="controls">
+
+                <div class="screen-analyze-bar">
+                    <select id="analyzeModeSelect" class="analyze-mode" aria-label="Analyze mode">
+
+                        <option value="ocr">OCR</option>
+                        <option value="summarize">Summarize</option>
+                        <option value="analyze_actions">What should I do next?</option>
+                    </select>
+                    <button id="analyzeScreenBtn" class="analyze-btn" type="button">Analyze Screen</button>
+                </div>
+                <form id="chatForm" class="chat-input-area" autocomplete="off">
+                    <input id="chatInput" type="text" placeholder="Ask T.A.R.S-D anything..." aria-label="Type your message" />
+                    <button id="sendBtn" class="send-btn" type="submit">Send</button>
+                </form>
+                <button id="micBtn" class="mic-btn" title="Tap to speak">
+                <div class="pulse-ring"></div>
+
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"></path>
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                    <line x1="12" y1="19" x2="12" y2="22"></line>
+                </svg>
+            </button>
+            <div id="status" class="status-text">Click the microphone to start</div>
+        </div>
+    </div>
+
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html>

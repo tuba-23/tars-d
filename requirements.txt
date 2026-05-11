@@ -1,0 +1,35 @@
+# ── Core Flask ────────────────────────────────────────────────────────────────
+Flask
+flask-cors
+python-dotenv
+
+# ── AI Providers ──────────────────────────────────────────────────────────────
+groq                        # Fast chat / command routing (llama-3.1-8b-instant)
+openai                      # GPT-4o vision + fallback chat
+elevenlabs                  # Premium TTS (eleven_turbo_v2)
+# google-generativeai       # Uncomment if you want Gemini support
+
+# ── Audio / Voice ─────────────────────────────────────────────────────────────
+pyttsx3                     # Offline TTS fallback
+SpeechRecognition           # Server-side STT (Google free tier)
+PyAudio                     # Microphone input for STT + wakeword
+pygame                      # Audio playback for ElevenLabs MP3 output
+pydub                       # Audio format conversion (optional)
+
+# ── Wakeword ──────────────────────────────────────────────────────────────────
+pvporcupine                 # Picovoice wakeword engine (requires model file + access key)
+numpy                       # PCM frame processing for Porcupine
+
+# ── Screen / OCR / Vision ─────────────────────────────────────────────────────
+easyocr                     # Local OCR fallback when GPT-4o is unavailable
+opencv-python               # Image preprocessing for OCR
+Pillow                      # Image I/O
+
+# ── System / Desktop ──────────────────────────────────────────────────────────
+pycaw                       # Windows volume control
+comtypes                    # COM interface for pycaw
+
+# ── Web / Document utilities ──────────────────────────────────────────────────
+requests
+beautifulsoup4
+pypdf
