@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import React, { useEffect, useMemo, useRef } from "react";
 import { motion } from "framer-motion";
 
 type Particle = {
@@ -13,7 +13,7 @@ type Particle = {
   opacity: number;
 };
 
-export function ParticlesBackground() {
+export const ParticlesBackground = React.memo(function ParticlesBackground() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number | null>(null);
 
@@ -114,5 +114,5 @@ export function ParticlesBackground() {
       />
     </div>
   );
-}
+});
 

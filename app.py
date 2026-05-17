@@ -1,1550 +1,1590 @@
-from flask import Flask, request, jsonify
-import os
-
-import base64
-import io
-# ── API clients ──────────────────────────────────────────────────────────────
-# Groq  → fast chat / command routing
-# OpenAI → GPT-4o vision (screen analysis) + fallback chat
-# ElevenLabs → high-quality TTS
-# Google → (reserved for future Gemini / Speech-to-Text use)
-
-import datetime
-import random
-import pickle
-import threading
-import re
-import subprocess
-import webbrowser
+"""
+T.A.R.S-D  --  app.py  (Main Backend)
+Multi-modal agentic hands-free desktop assistant.
+STT  TTS  OCR  Screen  Camera  Recording  File  System  Web  Tasks  Notes  AI
+"""
+from __future__ import annotations
+import os, sys, base64, io, datetime, random, pickle, threading, re
+import subprocess, webbrowser, time, traceback, shutil, socket
 from urllib.parse import quote_plus
 from dotenv import load_dotenv
+from flask import Flask, request, jsonify
+load_dotenv()
 
-from open_docs_utils import open_document_by_keywords
-from agentic_router_utils import action_parser
-from file_agent_utils import (
-    find_file_by_name,
-    open_file,
-    delete_path,
-    move_path,
-    rename_path,
-)
+# ── Flask ─────────────────────────────────────────────────────────────────────
+app = Flask(__name__)
+try:
+    from flask_cors import CORS
+    CORS(app, origins="*")
+except ImportError:
+    print("[CORS] pip install flask-cors")
 
-from groq import Groq
+# ── Optional imports ──────────────────────────────────────────────────────────
+def _try(mod):
+    try: return __import__(mod)
+    except ImportError: return None
 
-# Optional imports with graceful fallback
+cv2         = _try("cv2")
+np_mod      = _try("numpy")
+pygame_mod  = _try("pygame")
+sr_mod      = _try("speech_recognition")
+pyttsx3_mod = _try("pyttsx3")
+easyocr_mod = _try("easyocr")
+psutil_mod  = _try("psutil")
+vosk_mod    = _try("vosk")
+pvporcupine = _try("pvporcupine")
+pyaudio_mod = _try("pyaudio")
+
 try:
     from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
     from comtypes import CLSCTX_ALL
     AUDIO_AVAILABLE = True
-except ImportError:
+except Exception:
     AUDIO_AVAILABLE = False
 
-try:
-    import pyttsx3
-    tts_engine = pyttsx3.init()
-    TTS_AVAILABLE = True
-except Exception:
-    TTS_AVAILABLE = False
-    tts_engine = None
-
-try:
-    import pygame
-    PYGAME_AVAILABLE = True
-except ImportError:
-    PYGAME_AVAILABLE = False
-
-try:
-    import speech_recognition as sr
-    SR_AVAILABLE = True
-except ImportError:
-    SR_AVAILABLE = False
-
-try:
-    import pvporcupine
-    PORCUPINE_AVAILABLE = True
-except Exception:
-    PORCUPINE_AVAILABLE = False
-
-# Initialize Flask
-app = Flask(__name__)
-
-try:
-    from flask_cors import CORS
-    CORS(app)
-except ImportError:
-    print('[CORS] flask-cors not installed; frontend may fail for cross-origin requests.')
-
-
-
-# Wakeword / command loop state
-wakeword_enabled = True
-wakeword_listening = False
-wakeword_engine = None
-wakeword_thread = None
-wakeword_lock = threading.Lock()
-
-
-def wakeword_status():
-    return {
-        "enabled": bool(wakeword_enabled),
-        "listening": bool(wakeword_listening),
-        "available": bool(wakeword_engine is not None),
-    }
-
-
-def _init_wakeword_engine():
-    """Initialize Porcupine engine."""
-    global wakeword_engine
-    if wakeword_engine is not None:
-        return True
-
-    model_path = os.environ.get("WAKEWORD_MODEL_PATH")
-    if not model_path:
-        print("[Wakeword] WAKEWORD_MODEL_PATH not set. Wakeword disabled.")
-        return False
-
-    model_path = os.path.abspath(model_path)
-
+# pyttsx3
+TTS_AVAILABLE = False
+_tts_engine   = None
+if pyttsx3_mod:
     try:
-        sensitivity = float(os.environ.get("WAKEWORD_SENSITIVITY", "0.6"))
-        wakeword_engine = pvporcupine.create(
-            keyword_paths=[model_path],
-            sensitivities=[sensitivity],
-        )
-        print("[Wakeword] Engine initialized.")
-        return True
+        _tts_engine = pyttsx3_mod.init()
+        _tts_engine.setProperty("rate", 165)
+        _tts_engine.setProperty("volume", 0.95)
+        TTS_AVAILABLE = True
+        print("[TTS] pyttsx3 ready.")
     except Exception as e:
-        print(f"[Wakeword] Failed to initialize engine: {e}")
-        wakeword_engine = None
-        return False
+        print(f"[TTS] pyttsx3 failed: {e}")
 
-
-def _capture_command_audio_to_text(max_seconds=10):
-    """Capture command audio after wakeword then run STT."""
-    if not SR_AVAILABLE:
-        return ""
-    try:
-        recognizer = sr.Recognizer()
-        with sr.Microphone() as source:
-            recognizer.adjust_for_ambient_noise(source, duration=0.5)
-            audio = recognizer.listen(source, timeout=max_seconds)
-        return recognizer.recognize_google(audio)
-    except sr.WaitTimeoutError:
-        print("[STT] No speech detected")
-        return ""
-    except sr.UnknownValueError:
-        print("[STT] Could not understand audio")
-        return ""
-    except Exception as e:
-        print(f"[STT] Error: {e}")
-        return ""
-
-
-def _wakeword_loop():
-    global wakeword_listening, wakeword_enabled, wakeword_engine
-    if not PORCUPINE_AVAILABLE:
-        print("[Wakeword] pvporcupine not available.")
-        return
-    if not SR_AVAILABLE:
-        print("[Wakeword] speech_recognition not available.")
-        return
-
-    if not _init_wakeword_engine():
-        return
-
-    try:
-        import pyaudio
-        pa = pyaudio.PyAudio()
-    except Exception as e:
-        print(f"[Wakeword] PyAudio not available: {e}")
-        return
-
-    stream = None
-    try:
-        sample_rate = wakeword_engine.sample_rate
-        frame_length = wakeword_engine.frame_length
-
-        stream = pa.open(
-            rate=sample_rate,
-            channels=1,
-            format=pyaudio.paInt16,
-            input=True,
-            frames_per_buffer=frame_length,
-        )
-
-        wakeword_listening = True
-        print("[Wakeword] Listening for wakeword...")
-
-        while True:
-            with wakeword_lock:
-                if not wakeword_enabled:
-                    break
-
-            try:
-                pcm = stream.read(frame_length, exception_on_overflow=False)
-            except Exception as e:
-                print(f"[Wakeword] Audio read error: {e}")
-                break
-
-            import numpy as np
-            pcm16 = np.frombuffer(pcm, dtype=np.int16)
-
-            result = wakeword_engine.process(pcm16)
-
-            if result >= 0:
-                with wakeword_lock:
-                    if not wakeword_enabled:
-                        break
-                    wakeword_enabled = False
-
-                wakeword_listening = False
-                print("[Wakeword] Triggered!")
-
-                try:
-                    speak_text("Yes?")
-                except Exception as e:
-                    print(f"[Wakeword] Speak error: {e}")
-
-                try:
-                    command_text = _capture_command_audio_to_text(max_seconds=8)
-                    if command_text:
-                        print(f"[Wakeword] Command transcript: {command_text}")
-                        reply = executeCommand(command_text)
-                        if isinstance(reply, dict):
-                            reply_text = reply.get("reply", "I got your command")
-                        else:
-                            reply_text = str(reply)
-                        speak_text(reply_text)
-                    else:
-                        speak_text("I didn't catch that.")
-                except Exception as e:
-                    print(f"[Wakeword] Command processing error: {e}")
-                    speak_text("Voice command failed.")
-
-                with wakeword_lock:
-                    wakeword_enabled = True
-                    _init_wakeword_engine()
-                wakeword_listening = True
-                print("[Wakeword] Listening again...")
-
-    except Exception as e:
-        print(f"[Wakeword] Loop error: {e}")
-    finally:
-        wakeword_listening = False
-        try:
-            if stream:
-                stream.stop_stream()
-                stream.close()
-        except Exception:
-            pass
-        try:
-            pa.terminate()
-        except Exception:
-            pass
-
-
-# Load Groq
-load_dotenv()
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
-client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
-
-# ── OpenAI (GPT-4o vision + fallback chat) ───────────────────────────────────
-try:
-    from openai import OpenAI as _OpenAI
-    _OPENAI_KEY = os.environ.get("OPENAI_API_KEY")
-    openai_client = _OpenAI(api_key=_OPENAI_KEY) if _OPENAI_KEY else None
-    if openai_client:
-        print("[OpenAI] Client initialized (GPT-4o vision ready).")
-    else:
-        print("[OpenAI] OPENAI_API_KEY not set — vision will fall back to OCR+Groq.")
-except ImportError:
-    openai_client = None
-    print("[OpenAI] openai package not installed — pip install openai")
-
-# ── ElevenLabs (high-quality TTS) ────────────────────────────────────────────
+# ElevenLabs
+elevenlabs_client   = None
+ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
 try:
     from elevenlabs.client import ElevenLabs as _ElevenLabs
-    _ELEVEN_KEY = os.environ.get("ELEVENLAB_API_KEY")
-    elevenlabs_client = _ElevenLabs(api_key=_ELEVEN_KEY) if _ELEVEN_KEY else None
-    ELEVENLABS_VOICE_ID = os.environ.get("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")  # "Bella" default
-    if elevenlabs_client:
-        print("[ElevenLabs] Client initialized (premium TTS ready).")
-    else:
-        print("[ElevenLabs] ELEVENLAB_API_KEY not set — TTS falls back to pyttsx3.")
-except ImportError:
-    elevenlabs_client = None
-    ELEVENLABS_VOICE_ID = None
-    print("[ElevenLabs] elevenlabs package not installed — pip install elevenlabs")
+    _key = os.environ.get("ELEVENLABS_API_KEY") or os.environ.get("ELEVENLAB_API_KEY")
+    if _key:
+        elevenlabs_client = _ElevenLabs(api_key=_key)
+        print("[ElevenLabs] Ready.")
+except Exception:
+    pass
 
-chat_history = []
-TASKS_FILE = "tasks.pkl"
+# Groq
+from groq import Groq
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+groq_client  = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
+print("[Groq]", "Ready." if groq_client else "No GROQ_API_KEY.")
 
-# New globals
-notifications = []
-notification_history = []
-session_memory = []
-focus_mode_active = False
-completed_tasks_count = 0
-reminders_set_count = 0
-daily_reminders = []
-mood_history = []
+# OpenAI (GPT-4o vision)
+_openai_inst = None
+def get_openai_client():
+    global _openai_inst
+    if _openai_inst: return _openai_inst
+    key = os.environ.get("OPENAI_API_KEY", "")
+    if not key: return None
+    try:
+        from openai import OpenAI
+        _openai_inst = OpenAI(api_key=key, timeout=25.0, max_retries=1)
+        return _openai_inst
+    except Exception as e:
+        print(f"[OpenAI] {e}"); return None
 
-MAX_NOTIFICATION_HISTORY = 50
-COMMON_DOCUMENT_EXTENSIONS = [
-    ".doc", ".docx", ".pdf", ".txt", ".md", ".rtf",
-    ".xls", ".xlsx", ".csv", ".ppt", ".pptx", ".json", ".py",
+# ── System prompt ─────────────────────────────────────────────────────────────
+SYSTEM_PROMPT = (
+    "You are T.A.R.S-D, an advanced hands-free desktop AI assistant like Alexa, Siri, and JARVIS combined.\n"
+    "Personality: helpful, witty, concise, slightly humorous.\n"
+    "Rules:\n"
+    "- Respond in plain conversational English, 1-3 sentences for simple commands.\n"
+    "- For lists use numbered items. For code use code blocks.\n"
+    "- Never say you can't do something without offering an alternative.\n"
+    "- Detect emotional state and respond empathetically.\n"
+    "- For desktop commands give a brief confirmation.\n"
+    "- When asked to summarize, ALWAYS summarize — never refuse.\n"
+    "- Max 120 words unless user requests longer output.\n"
+    "- Use [STICKER:emoji_name] tokens for emotional moments."
+)
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+TASKS_FILE    = "tasks.pkl"
+NOTES_FILE    = "notes.pkl"
+HOME          = os.path.expanduser("~")
+MAX_NOTIF_HIST = 100
+MAX_SESSION   = 20
+GROQ_MODEL    = "llama-3.1-8b-instant"
+GROQ_SMART    = "llama-3.3-70b-versatile"
+
+COMMON_EXT = [
+    ".doc",".docx",".pdf",".txt",".md",".rtf",
+    ".xls",".xlsx",".csv",".ppt",".pptx",".json",".py",
+    ".js",".ts",".html",".css",".yaml",".yml",".env",
 ]
-APP_ALIASES = {
-    "notepad": ["notepad", "notepad app", "notes"],
-    "calculator": ["calculator", "calc"],
-    "paint": ["paint", "mspaint"],
-    "file explorer": ["file explorer", "explorer"],
-    "command prompt": ["command prompt", "cmd"],
-    "powershell": ["powershell", "terminal"],
-    "task manager": ["task manager"],
-    "snipping tool": ["snipping tool", "snip"],
-    "settings": ["settings", "windows settings"],
-    "camera": ["camera", "camera app"],
+
+LOCATION_MAP = {
+    "project":        os.getcwd(),
+    "project folder": os.getcwd(),
+    "workspace":      os.getcwd(),
+    "downloads":      os.path.join(HOME, "Downloads"),
+    "documents":      os.path.join(HOME, "Documents"),
+    "desktop":        os.path.join(HOME, "Desktop"),
+    "pictures":       os.path.join(HOME, "Pictures"),
+    "music":          os.path.join(HOME, "Music"),
+    "videos":         os.path.join(HOME, "Videos"),
+    "appdata":        os.environ.get("APPDATA", os.path.join(HOME, "AppData", "Roaming")),
+    "temp":           os.environ.get("TEMP", "C:\\Windows\\Temp"),
 }
-APP_LAUNCH_TARGETS = {
-    "notepad": ["notepad.exe"],
-    "calculator": ["calc.exe"],
-    "paint": ["mspaint.exe"],
-    "file explorer": ["explorer.exe"],
-    "command prompt": ["cmd.exe"],
-    "powershell": ["powershell.exe"],
-    "task manager": ["taskmgr.exe"],
-    "snipping tool": ["snippingtool.exe"],
-    "settings": "ms-settings:",
-    "camera": "microsoft.windows.camera:",
+
+BUILTIN_APPS = {
+    "notepad":           ("Notepad",           ["notepad.exe"]),
+    "notes":             ("Notepad",           ["notepad.exe"]),
+    "text editor":       ("Notepad",           ["notepad.exe"]),
+    "calculator":        ("Calculator",        ["calc.exe"]),
+    "calc":              ("Calculator",        ["calc.exe"]),
+    "paint":             ("Paint",             ["mspaint.exe"]),
+    "file explorer":     ("File Explorer",     ["explorer.exe"]),
+    "explorer":          ("File Explorer",     ["explorer.exe"]),
+    "cmd":               ("Command Prompt",    ["cmd.exe"]),
+    "command prompt":    ("Command Prompt",    ["cmd.exe"]),
+    "console":           ("Command Prompt",    ["cmd.exe"]),
+    "powershell":        ("PowerShell",        ["powershell.exe"]),
+    "terminal":          ("Windows Terminal",  ["wt.exe"]),
+    "windows terminal":  ("Windows Terminal",  ["wt.exe"]),
+    "task manager":      ("Task Manager",      ["taskmgr.exe"]),
+    "snipping tool":     ("Snipping Tool",     ["snippingtool.exe"]),
+    "snip":              ("Snipping Tool",     ["snippingtool.exe"]),
+    "screenshot tool":   ("Snipping Tool",     ["snippingtool.exe"]),
+    "settings":          ("Settings",          "ms-settings:"),
+    "camera":            ("Camera",            "microsoft.windows.camera:"),
+    "store":             ("Microsoft Store",   "ms-windows-store:"),
+    "clock":             ("Clock",             "ms-clock:"),
+    "mail":              ("Mail",              "outlookmail:"),
+    "maps":              ("Maps",              "bingmaps:"),
+    "control panel":     ("Control Panel",     ["control.exe"]),
+    "device manager":    ("Device Manager",    ["devmgmt.msc"]),
+    "wordpad":           ("WordPad",           ["write.exe"]),
+    "character map":     ("Character Map",     ["charmap.exe"]),
+    "magnifier":         ("Magnifier",         ["magnify.exe"]),
 }
+
+THIRD_PARTY_APPS = {
+    "vscode":               ["code.exe", "Code.exe"],
+    "visual studio code":   ["code.exe", "Code.exe"],
+    "vs code":              ["code.exe", "Code.exe"],
+    "chrome":               ["chrome.exe"],
+    "google chrome":        ["chrome.exe"],
+    "firefox":              ["firefox.exe"],
+    "edge":                 ["msedge.exe"],
+    "brave":                ["brave.exe"],
+    "opera":                ["opera.exe"],
+    "discord":              ["Discord.exe"],
+    "spotify":              ["Spotify.exe"],
+    "steam":                ["steam.exe"],
+    "obs":                  ["obs64.exe", "obs.exe"],
+    "vlc":                  ["vlc.exe"],
+    "postman":              ["Postman.exe"],
+    "slack":                ["slack.exe"],
+    "zoom":                 ["Zoom.exe"],
+    "teams":                ["Teams.exe"],
+    "microsoft teams":      ["Teams.exe"],
+    "word":                 ["WINWORD.EXE"],
+    "microsoft word":       ["WINWORD.EXE"],
+    "excel":                ["EXCEL.EXE"],
+    "microsoft excel":      ["EXCEL.EXE"],
+    "powerpoint":           ["POWERPNT.EXE"],
+    "outlook":              ["OUTLOOK.EXE"],
+    "pycharm":              ["pycharm64.exe", "pycharm.exe"],
+    "android studio":       ["studio64.exe"],
+    "figma":                ["figma.exe"],
+    "notion":               ["Notion.exe"],
+    "whatsapp":             ["WhatsApp.exe"],
+    "telegram":             ["Telegram.exe"],
+    "skype":                ["Skype.exe"],
+    "gimp":                 ["gimp-2.10.exe", "gimp.exe"],
+    "7zip":                 ["7zFM.exe"],
+    "winrar":               ["WinRAR.exe"],
+    "git bash":             ["git-bash.exe"],
+    "github desktop":       ["GitHubDesktop.exe"],
+    "docker":               ["Docker Desktop.exe"],
+    "cursor":               ["Cursor.exe"],
+    "sublime":              ["sublime_text.exe"],
+    "notepad++":            ["notepad++.exe"],
+    "insomnia":             ["Insomnia.exe"],
+    "dbeaver":              ["dbeaver.exe"],
+    "warp":                 ["warp.exe"],
+}
+
+_TP_ROOTS = [
+    os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs"),
+    "C:\\Program Files",
+    "C:\\Program Files (x86)",
+    os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WindowsApps"),
+]
+
 WEBSITE_ALIASES = {
-    "google": "https://www.google.com",
-    "youtube": "https://www.youtube.com",
-    "gmail": "https://mail.google.com",
-    "github": "https://github.com",
-    "linkedin": "https://www.linkedin.com",
-    "whatsapp": "https://web.whatsapp.com",
-    "instagram": "https://www.instagram.com",
-    "facebook": "https://www.facebook.com",
-    "x": "https://x.com",
-    "twitter": "https://x.com",
-    "chatgpt": "https://chatgpt.com",
+    "google":        "https://www.google.com",
+    "youtube":       "https://www.youtube.com",
+    "gmail":         "https://mail.google.com",
+    "github":        "https://github.com",
+    "linkedin":      "https://www.linkedin.com",
+    "whatsapp":      "https://web.whatsapp.com",
+    "instagram":     "https://www.instagram.com",
+    "facebook":      "https://www.facebook.com",
+    "x":             "https://x.com",
+    "twitter":       "https://x.com",
+    "chatgpt":       "https://chatgpt.com",
+    "reddit":        "https://www.reddit.com",
+    "stackoverflow": "https://stackoverflow.com",
+    "medium":        "https://medium.com",
+    "netflix":       "https://www.netflix.com",
+    "amazon":        "https://www.amazon.in",
+    "drive":         "https://drive.google.com",
+    "google drive":  "https://drive.google.com",
+    "meet":          "https://meet.google.com",
+    "google meet":   "https://meet.google.com",
+    "docs":          "https://docs.google.com",
+    "google docs":   "https://docs.google.com",
+    "sheets":        "https://sheets.google.com",
+    "slides":        "https://slides.google.com",
+    "calendar":      "https://calendar.google.com",
+    "maps":          "https://maps.google.com",
+    "google maps":   "https://maps.google.com",
+    "notion":        "https://www.notion.so",
+    "figma":         "https://www.figma.com",
+    "vercel":        "https://vercel.com",
+    "netlify":       "https://netlify.com",
+    "heroku":        "https://heroku.com",
+    "aws":           "https://aws.amazon.com",
+    "azure":         "https://portal.azure.com",
+    "gcp":           "https://console.cloud.google.com",
+    "claude":        "https://claude.ai",
+    "perplexity":    "https://perplexity.ai",
+    "huggingface":   "https://huggingface.co",
+    "wikipedia":     "https://www.wikipedia.org",
+    "canva":         "https://www.canva.com",
+    "trello":        "https://trello.com",
+    "twitch":        "https://www.twitch.tv",
+    "paypal":        "https://www.paypal.com",
+    "zerodha":       "https://kite.zerodha.com",
+    "moneycontrol":  "https://www.moneycontrol.com",
 }
 
+# ── Global state ──────────────────────────────────────────────────────────────
+notifications         : list = []
+notification_history  : list = []
+session_memory        : list = []
+mood_history          : list = []
+daily_reminders       : list = []
+reminders_set_count   : int  = 0
+completed_tasks_count : int  = 0
+focus_mode_active     : bool = False
+last_context_text     : str  = ""
+recording_active      : bool = False
+_recording_thread     = None
 
-def _remember_notification(message: str):
-    if not message:
+# Wake-word state (Porcupine + Vosk)
+wakeword_enabled   : bool = True
+wakeword_listening : bool = False
+wakeword_engine    = None
+wakeword_thread    = None
+wakeword_lock      = threading.Lock()
+_tts_lock          = threading.Lock()
+
+# ── Persistence ───────────────────────────────────────────────────────────────
+def _load(path, default):
+    try:
+        with open(path, "rb") as f: return pickle.load(f)
+    except Exception: return default
+
+def _save(path, data):
+    with open(path, "wb") as f: pickle.dump(data, f)
+
+def load_tasks(): return _load(TASKS_FILE, [])
+def save_tasks(t): _save(TASKS_FILE, t)
+def load_notes(): return _load(NOTES_FILE, [])
+def save_notes(n): _save(NOTES_FILE, n)
+
+# ── TTS ───────────────────────────────────────────────────────────────────────
+def speak_text(text: str):
+    if not text: return
+    clean = re.sub(r"\[STICKER:\w+\]", "", text).strip()
+    clean = re.sub(r"[*_#`]", "", clean).strip()[:500]
+    if not clean: return
+
+    if elevenlabs_client:
+        def _eleven():
+            try:
+                audio = b"".join(elevenlabs_client.text_to_speech.convert(
+                    voice_id=ELEVENLABS_VOICE_ID, text=clean[:400],
+                    model_id="eleven_turbo_v2", output_format="mp3_44100_128",
+                ))
+                if not pygame_mod: return
+                if not pygame_mod.mixer.get_init():
+                    pygame_mod.mixer.init(frequency=44100)
+                snd = pygame_mod.mixer.Sound(io.BytesIO(audio))
+                snd.play()
+                while pygame_mod.mixer.get_busy(): time.sleep(0.05)
+            except Exception as e:
+                print(f"[ElevenLabs] {e}")
+                _pyttsx3_say(clean)
+        threading.Thread(target=_eleven, daemon=True).start()
         return
-    notifications.append(message)
-    notification_history.append(message)
-    if len(notification_history) > MAX_NOTIFICATION_HISTORY:
-        del notification_history[:-MAX_NOTIFICATION_HISTORY]
+    _pyttsx3_say(clean)
 
+def _pyttsx3_say(text: str):
+    if not TTS_AVAILABLE or not _tts_engine: return
+    def _go():
+        with _tts_lock:
+            try: _tts_engine.say(text[:400]); _tts_engine.runAndWait()
+            except Exception as e: print(f"[pyttsx3] {e}")
+    threading.Thread(target=_go, daemon=True).start()
 
-def _tokenize_keywords(text: str):
-    stop_words = {
-        "open", "launch", "start", "the", "a", "an", "my", "please",
-        "word", "doc", "document", "file", "pdf", "folder", "app", "application",
-    }
-    tokens = re.split(r"[^a-z0-9]+", (text or "").lower())
-    return [token for token in tokens if token and token not in stop_words]
-
-
-def _local_text_summary(text: str, max_lines: int = 5):
-    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
-    if not lines:
-        return "No readable text detected."
-    preview = lines[:max_lines]
-    if len(lines) > max_lines:
-        preview.append(f"...and {len(lines) - max_lines} more lines.")
-    return "\n".join(f"- {line}" for line in preview)
-
-
-def _fallback_assistant_reply(query: str):
-    q = (query or "").strip()
-    if not q:
-        return "I didn't catch that."
-    return (
-        "I can help with desktop actions, files, reminders, OCR, screen analysis, "
-        "and conversational assistance. Try a direct command like "
-        "'open notepad', 'show tasks', or 'analyze my screen'."
-    )
-
-
-def _open_with_shell(target: str):
+# ── AI core ───────────────────────────────────────────────────────────────────
+def _ai(prompt: str, extra_sys: str = "", smart: bool = False, max_tok: int = 250) -> str:
+    global session_memory
+    if not groq_client:
+        return "AI unavailable (no GROQ_API_KEY). I can still handle desktop commands!"
     try:
-        os.startfile(target)
-        return True, None
-    except Exception as exc:
-        return False, exc
-
-
-def _launch_process(command):
-    try:
-        subprocess.Popen(command)
-        return True, None
-    except Exception as exc:
-        return False, exc
-
-
-def _open_known_website(target: str):
-    cleaned = (target or "").strip().lower()
-    if cleaned in WEBSITE_ALIASES:
-        url = WEBSITE_ALIASES[cleaned]
-        webbrowser.open(url)
-        return f"Opening {cleaned} in your browser."
-
-    if cleaned.startswith(("http://", "https://")):
-        webbrowser.open(cleaned)
-        return f"Opening {cleaned} in your browser."
-
-    if "." in cleaned and " " not in cleaned:
-        url = cleaned if cleaned.startswith(("http://", "https://")) else f"https://{cleaned}"
-        webbrowser.open(url)
-        return f"Opening {url} in your browser."
-
-    return None
-
-
-def _open_known_application(target: str):
-    cleaned = re.sub(r"\b(the|app|application|program)\b", "", (target or "").lower()).strip()
-    for app_name, aliases in APP_ALIASES.items():
-        if cleaned in aliases or any(alias in cleaned for alias in aliases):
-            launch_target = APP_LAUNCH_TARGETS[app_name]
-            if isinstance(launch_target, str):
-                ok, err = _open_with_shell(launch_target)
-            else:
-                ok, err = _launch_process(launch_target)
-            if ok:
-                return f"Opening {app_name}."
-            return f"I found {app_name}, but couldn't launch it: {err}"
-    return None
-
-
-def _open_common_location(target: str):
-    cleaned = re.sub(r"\bthe\b", "", (target or "").lower()).strip()
-    location_map = {
-        "project": os.getcwd(),
-        "project folder": os.getcwd(),
-        "workspace": os.getcwd(),
-        "downloads": os.path.join(os.path.expanduser("~"), "Downloads"),
-        "documents": os.path.join(os.path.expanduser("~"), "Documents"),
-        "desktop": os.path.join(os.path.expanduser("~"), "Desktop"),
-    }
-    location = location_map.get(cleaned)
-    if location and os.path.exists(location):
-        ok, err = _open_with_shell(location)
-        if ok:
-            return f"Opening {cleaned}."
-        return f"I found {cleaned}, but couldn't open it: {err}"
-    return None
-
-
-def _open_local_resource(target: str):
-    target = (target or "").strip()
-    if not target:
-        return "Tell me what you want me to open."
-
-    location_result = _open_common_location(target)
-    if location_result:
-        return location_result
-
-    app_result = _open_known_application(target)
-    if app_result:
-        return app_result
-
-    website_result = _open_known_website(target)
-    if website_result:
-        return website_result
-
-    exact_match = find_file_by_name(target, extensions=COMMON_DOCUMENT_EXTENSIONS)
-    if exact_match:
-        return open_file(exact_match)
-
-    keywords = _tokenize_keywords(target)
-    if keywords:
-        document_result = open_document_by_keywords(
-            keywords,
-            extensions=COMMON_DOCUMENT_EXTENSIONS,
-        )
-        if not document_result.lower().startswith("couldn't find"):
-            return document_result
-
-        fuzzy_target = " ".join(keywords)
-        fuzzy_match = find_file_by_name(fuzzy_target, extensions=COMMON_DOCUMENT_EXTENSIONS)
-        if fuzzy_match:
-            return open_file(fuzzy_match)
-
-    return (
-        f"I couldn't find '{target}'. Try a more specific file name, app name, or website."
-    )
-
-
-def _resolve_destination_directory(destination: str):
-    destination = (destination or "").strip()
-    if not destination:
-        return None
-
-    lower = destination.lower()
-    common_destinations = {
-        "project": os.getcwd(),
-        "project folder": os.getcwd(),
-        "workspace": os.getcwd(),
-        "documents": os.path.join(os.path.expanduser("~"), "Documents"),
-        "downloads": os.path.join(os.path.expanduser("~"), "Downloads"),
-        "desktop": os.path.join(os.path.expanduser("~"), "Desktop"),
-    }
-    if lower in common_destinations:
-        return common_destinations[lower]
-
-    if os.path.isdir(destination):
-        return destination
-
-    candidate = os.path.join(os.getcwd(), destination)
-    if os.path.isdir(candidate):
-        return candidate
-
-    return candidate
-
-
-def _handle_file_management(query: str):
-    rename_match = re.search(
-        r"rename\s+(?:the\s+)?(?:file|document|folder)?\s*(.+?)\s+to\s+(.+)$",
-        query,
-        re.IGNORECASE,
-    )
-    if rename_match:
-        source_name = rename_match.group(1).strip()
-        new_name = rename_match.group(2).strip()
-        source_path = find_file_by_name(source_name, extensions=COMMON_DOCUMENT_EXTENSIONS) or source_name
-        return rename_path(source_path, new_name)
-
-    move_match = re.search(
-        r"move\s+(?:the\s+)?(?:file|document|folder)?\s*(.+?)\s+to\s+(.+)$",
-        query,
-        re.IGNORECASE,
-    )
-    if move_match:
-        source_name = move_match.group(1).strip()
-        destination = move_match.group(2).strip()
-        source_path = find_file_by_name(source_name, extensions=COMMON_DOCUMENT_EXTENSIONS) or source_name
-        if not os.path.exists(source_path):
-            return "I couldn't find the source file to move."
-        destination_dir = _resolve_destination_directory(destination)
-        destination_path = os.path.join(destination_dir, os.path.basename(source_path))
-        return move_path(source_path, destination_path)
-
-    delete_match = re.search(
-        r"(?:delete|remove)\s+(?:the\s+)?(?:file|document|folder)?\s*(.+)$",
-        query,
-        re.IGNORECASE,
-    )
-    if delete_match and "remove task" not in query.lower():
-        target_name = delete_match.group(1).strip()
-        target_path = find_file_by_name(target_name, extensions=COMMON_DOCUMENT_EXTENSIONS) or target_name
-        return delete_path(target_path)
-
-    return None
-
-
-def _handle_search_command(query_stripped: str):
-    search_match = re.search(
-        r"(?:search|google|look up)\s+(?:the web\s+)?for\s+(.+)$",
-        query_stripped,
-        re.IGNORECASE,
-    )
-    if not search_match:
-        return None
-    search_term = search_match.group(1).strip()
-    if not search_term:
-        return "Tell me what you'd like me to search for."
-    search_url = f"https://www.google.com/search?q={quote_plus(search_term)}"
-    webbrowser.open(search_url)
-    return f"Searching the web for {search_term}."
-
-
-def _handle_power_command(query_stripped: str):
-    command_map = {
-        "lock laptop": (["rundll32.exe", "user32.dll,LockWorkStation"], "Locking your computer."),
-        "lock computer": (["rundll32.exe", "user32.dll,LockWorkStation"], "Locking your computer."),
-        "restart laptop": (["shutdown", "/r", "/t", "0"], "Restarting your computer."),
-        "restart computer": (["shutdown", "/r", "/t", "0"], "Restarting your computer."),
-        "shutdown laptop": (["shutdown", "/s", "/t", "0"], "Shutting down your computer."),
-        "shutdown computer": (["shutdown", "/s", "/t", "0"], "Shutting down your computer."),
-    }
-    for trigger, (command, message) in command_map.items():
-        if trigger in query_stripped:
-            ok, err = _launch_process(command)
-            if ok:
-                return message
-            return f"I couldn't run that system command: {err}"
-    return None
-
-
-def _summarize_notifications():
-    recent = [item for item in notification_history[-5:] if item]
-    if not recent:
-        return "No recent notifications yet."
-    if client is not None:
-        prompt = (
-            "Summarize these recent T.A.R.S-D notifications in 2 short sentences "
-            "with the most recent first:\n- " + "\n- ".join(recent)
-        )
-        return chat_with_gpt(prompt)
-    return (
-        f"You have {len(recent)} recent notification(s). "
-        f"Latest: {recent[-1]} "
-        f"Earlier: {' | '.join(recent[:-1]) if len(recent) > 1 else 'none'}"
-    )
-
-
-def chat_with_gpt(query, system_prompt=None):
-    global chat_history, session_memory
-    if client is None:
-        return _fallback_assistant_reply(query)
-    try:
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-
+        sys_msg = SYSTEM_PROMPT + ("\n" + extra_sys if extra_sys else "")
+        msgs = [{"role": "system", "content": sys_msg}]
         if session_memory:
-            messages.extend(session_memory[-10:])
-
-        chat_history.append({"role": "user", "content": query})
-        messages.append({"role": "user", "content": query})
-
-        response = client.chat.completions.create(
-            model="llama-3.1-8b-instant",
-            messages=messages,
-            temperature=0.7,
-            max_tokens=256,
-            top_p=1,
-            frequency_penalty=0,
-            presence_penalty=0,
+            msgs.extend(session_memory[-(MAX_SESSION * 2):])
+        msgs.append({"role": "user", "content": prompt})
+        resp = groq_client.chat.completions.create(
+            model=GROQ_SMART if smart else GROQ_MODEL,
+            messages=msgs, temperature=0.65, max_tokens=max_tok, top_p=1,
         )
-        reply = response.choices[0].message.content.strip()
-        chat_history.append({"role": "assistant", "content": reply})
-
-        session_memory.append({"role": "user", "content": query})
-        session_memory.append({"role": "assistant", "content": reply})
-        if len(session_memory) > 10:
-            session_memory = session_memory[-10:]
-
+        reply = resp.choices[0].message.content.strip()
+        session_memory.extend([
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": reply},
+        ])
+        if len(session_memory) > MAX_SESSION * 2:
+            session_memory = session_memory[-(MAX_SESSION * 2):]
         return reply
     except Exception as e:
-        print(f"Error in chat_with_gpt: {e}")
-        return "Sorry, I encountered an error while processing your request."
+        print(f"[AI] {e}")
+        return "I hit a snag. Please try again."
 
+# ── Intent detection ──────────────────────────────────────────────────────────
+_INTENTS = [
+    ("screen_analysis",  ["analyze my screen","analyse my screen","analyze screen","what do i do next","what should i do next","screen error","look at my screen","analyze this","analyse this"]),
+    ("ocr",              ["read my screen","read screen","read the screen","ocr","scan screen","what does this say","extract text","read text on"]),
+    ("summarize_screen", ["summarize my screen","summarise my screen","summarize screen","summarize the screen","summarize this page","describe my screen","describe the screen"]),
+    ("summarize_context",["summarize this","summarise this","summarize that","give me a summary","sum up","tldr","tl;dr"]),
+    ("camera",           ["take photo","take a photo","take picture","take a picture","capture photo","selfie","snapshot","take my picture","photograph"]),
+    ("start_recording",  ["start recording","record screen","record my screen","begin recording","capture screen video","record video"]),
+    ("stop_recording",   ["stop recording","end recording","finish recording","stop video"]),
+    ("system_info",      ["system info","system information","cpu usage","ram usage","memory usage","disk usage","battery level","battery status","my ip","ip address","network info"]),
+    ("clipboard",        ["copy to clipboard","clipboard content","show clipboard","what's in clipboard","read clipboard"]),
+    ("notification_summary",["summarize notifications","show notifications","latest notifications","my notifications","recent alerts"]),
+    ("file_management",  ["rename file","rename folder","move file","move folder","delete file","delete folder","remove file","copy file","create folder","new folder","list files","find file","search file"]),
+    ("open_app",         ["open ","launch ","start ","run "]),
+    ("web_search",       ["search for","search the web","google for","google search","look up","find on web","search web","search internet","search online"]),
+    ("play_music",       ["play ","play song","play music","play a song","play me "]),
+    ("time_date",        ["what time","current time","the time","time now","what date","today date","today's date","current date","what day","what year","what month"]),
+    ("weather",          ["weather","temperature outside","will it rain","forecast","how hot","how cold","umbrella"]),
+    ("system_control",   ["increase volume","decrease volume","volume up","volume down","set volume","mute","unmute","lock laptop","lock computer","lock screen","restart","shutdown","shut down","hibernate","sleep mode","take screenshot","screenshot","empty recycle","clear temp","kill process","end task","close app"]),
+    ("task_reminder",    ["add task","new task","create task","show tasks","list tasks","my tasks","remove task","delete task","complete task","to-do","todo","set reminder","set alarm","remind me","daily reminder","upcoming reminders"]),
+    ("notes",            ["take a note","add note","save note","show notes","list notes","my notes","note this","remember this","delete note","clear notes"]),
+    ("plan_day",         ["plan my day","daily plan","schedule my day","plan today","what's my plan"]),
+    ("focus_break",      ["focus mode","start focus","activate focus","take a break","break mode","need a break","pomodoro"]),
+    ("mood",             ["i'm bored","im bored","bored","i'm sad","im sad","i'm tired","im tired","i'm stressed","im stressed","i'm lonely","im lonely","i feel","how am i doing","my mood","i'm happy","im happy","i'm anxious","im anxious","mentally exhausted","burnout","overwhelmed"]),
+    ("entertainment",    ["riddle","give me a riddle","quiz","trivia","fun fact","random fact","truth or dare","would you rather","play a game"]),
+    ("code_help",        ["write code","debug this","fix this code","explain this code","generate code","code for","function to","python script","javascript for","how to code","write a script"]),
+    ("math",             ["calculate","what is","compute","solve","percentage of","square root","factorial"]),
+    ("suggestion",       ["give me a tip","any suggestions","suggest something","any advice","inspire me","motivate me","give me a quote","motivation"]),
+    ("dashboard",        ["dashboard","my stats","show stats","system stats"]),
+    ("clear_chat",       ["clear chat","clear history","new conversation","reset chat","forget everything"]),
+    ("help",             ["help","what can you do","commands","list commands","tars help"]),
+]
 
-def load_tasks():
+def detect_intent(query: str) -> str:
+    q = query.lower().strip()
+    for intent, triggers in _INTENTS:
+        for t in triggers:
+            if t in q: return intent
+    if re.search(r"\b[\w.-]+\.(com|org|net|io|dev|ai|co|in|uk|us)\b", q):
+        return "open_app"
+    return "conversation"
+
+# ── Launch helpers ────────────────────────────────────────────────────────────
+def _shell(target):
+    try: os.startfile(target); return True, ""
+    except Exception as e: return False, str(e)
+
+def _proc(args):
     try:
-        with open(TASKS_FILE, "rb") as file:
-            return pickle.load(file)
-    except (FileNotFoundError, EOFError):
-        return []
+        subprocess.Popen(args, shell=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True, ""
+    except Exception as e: return False, str(e)
 
+def _find_tp_exe(exe_names):
+    for root in _TP_ROOTS:
+        if not os.path.isdir(root): continue
+        for dp, _, files in os.walk(root):
+            fl = [f.lower() for f in files]
+            for exe in exe_names:
+                if exe.lower() in fl:
+                    return os.path.join(dp, files[fl.index(exe.lower())])
+    return None
 
-def save_tasks(tasks):
-    with open(TASKS_FILE, "wb") as file:
-        pickle.dump(tasks, file)
+def _strip_verb(q):
+    return re.sub(r"^(open|launch|start|run|show|display)\s+", "", q.strip(), flags=re.I).strip()
 
+# ── Find file smart ───────────────────────────────────────────────────────────
+def _find_file(name: str, roots=None) -> str | None:
+    roots = roots or [HOME, os.path.join(HOME,"Downloads"), os.path.join(HOME,"Documents"),
+                      os.path.join(HOME,"Desktop"), os.getcwd()]
+    name_l = name.lower()
+    for root in roots:
+        if not os.path.isdir(root): continue
+        for dp, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in {"node_modules",".git","__pycache__"}]
+            for f in files:
+                if name_l in f.lower(): return os.path.join(dp, f)
+    return None
 
-def add_task(task):
-    tasks = load_tasks()
-    tasks.append(task)
-    save_tasks(tasks)
-    return f"Task added: {task}"
+# ── Open command ──────────────────────────────────────────────────────────────
+def _resolve_open(target: str) -> str:
+    tl = target.lower().strip()
+    skip = {"focus mode","break mode","daily plan"}
+    if tl in skip: return ""
 
+    # 1. Folder
+    for key, path in LOCATION_MAP.items():
+        if tl == key or tl.endswith(" " + key):
+            if os.path.exists(path):
+                ok, err = _shell(path)
+                return f"Opening {key}." if ok else f"Couldn't open {key}: {err}"
 
-def show_tasks():
-    tasks = load_tasks()
-    if not tasks:
-        return "TASKS_EMPTY: Your to-do list is empty."
-    resp = "TASKS_LIST:"
-    for i, task in enumerate(tasks, start=1):
-        resp += f"{i}. {task}|"
-    return resp
+    # 2. Built-in app
+    if tl in BUILTIN_APPS:
+        name, launch = BUILTIN_APPS[tl]
+        ok, err = _shell(launch) if isinstance(launch, str) else _proc(launch)
+        return f"Opening {name}." if ok else f"Found {name} but couldn't launch: {err}"
 
+    # 3. Third-party app
+    for key, exes in THIRD_PARTY_APPS.items():
+        if tl == key or key in tl or tl in key:
+            exe = _find_tp_exe(exes)
+            if exe:
+                ok, err = _proc([exe])
+                return f"Opening {key}." if ok else f"Found {key} but couldn't launch: {err}"
+            return f"I couldn't find {key} installed. Want me to search online?"
 
-def remove_task(task_number):
-    global completed_tasks_count
-    tasks = load_tasks()
+    # 4. Website alias
+    if tl in WEBSITE_ALIASES:
+        webbrowser.open(WEBSITE_ALIASES[tl])
+        return f"Opening {tl} in your browser."
+
+    # 5. Bare domain
+    if re.match(r"^[\w.-]+\.(com|org|net|io|dev|ai|co|in|uk|us)$", tl):
+        webbrowser.open("https://" + tl)
+        return f"Opening {tl}."
+
+    if tl.startswith(("http://", "https://")):
+        webbrowser.open(target)
+        return f"Opening {target}."
+
+    # 6. File (only if file keyword present)
+    fwords = {"file","pdf","doc","document","txt","csv","xlsx","pptx","folder","report","notes","script","py","json"}
+    if any(w in tl for w in fwords):
+        found = _find_file(target)
+        if found:
+            ok, err = _shell(found)
+            return f"Opening {os.path.basename(found)}." if ok else f"Found file but couldn't open: {err}"
+        return f"Couldn't find a file matching '{target}'."
+
+    return f"I'm not sure what '{target}' refers to. Is it an app, website, or file?"
+
+def open_app_command(query: str) -> str | None:
+    target = _strip_verb(query)
+    if not target: return None
+    result = _resolve_open(target)
+    return result if result else None
+
+# ── File management ───────────────────────────────────────────────────────────
+def file_management_command(query: str) -> str:
+    q = query.strip()
+    ql = q.lower()
+
+    m = re.search(r"(?:list|show)\s+files?\s+(?:in\s+)?(.+)$", ql)
+    if m:
+        loc = m.group(1).strip()
+        path = LOCATION_MAP.get(loc, os.path.join(HOME, loc))
+        if os.path.isdir(path):
+            items = os.listdir(path)[:20]
+            return ("Files in " + loc + ":\n" + "\n".join("• " + i for i in items)) if items else f"{loc} is empty."
+        return f"Couldn't find: {loc}"
+
+    m = re.search(r"(?:find|search)\s+(?:file\s+)?(?:for\s+)?(.+)$", ql)
+    if m:
+        found = _find_file(m.group(1).strip())
+        return f"Found: {found}" if found else f"No file matching '{m.group(1).strip()}' found."
+
+    m = re.search(r"(?:create|make|new)\s+folder\s+(?:named?\s+)?(.+)$", ql)
+    if m:
+        folder = m.group(1).strip()
+        path = os.path.join(os.getcwd(), folder)
+        try: os.makedirs(path, exist_ok=True); return f"Folder '{folder}' created."
+        except Exception as e: return f"Couldn't create folder: {e}"
+
+    m = re.search(r"rename\s+(?:the\s+)?(?:file|folder)?\s*(.+?)\s+to\s+(.+)$", q, re.I)
+    if m:
+        src = _find_file(m.group(1).strip()) or m.group(1).strip()
+        if not os.path.exists(src): return f"Couldn't find '{m.group(1).strip()}'."
+        dest = os.path.join(os.path.dirname(src), m.group(2).strip())
+        try: os.rename(src, dest); return f"Renamed to '{m.group(2).strip()}'."
+        except Exception as e: return f"Rename failed: {e}"
+
+    m = re.search(r"move\s+(?:the\s+)?(?:file|folder)?\s*(.+?)\s+to\s+(.+)$", q, re.I)
+    if m:
+        src = _find_file(m.group(1).strip()) or m.group(1).strip()
+        if not os.path.exists(src): return f"Couldn't find '{m.group(1).strip()}'."
+        dest_dir = LOCATION_MAP.get(m.group(2).strip().lower(), m.group(2).strip())
+        dest = os.path.join(dest_dir, os.path.basename(src))
+        try: shutil.move(src, dest); return f"Moved '{os.path.basename(src)}' to {m.group(2).strip()}."
+        except Exception as e: return f"Move failed: {e}"
+
+    m = re.search(r"(?:delete|remove)\s+(?:the\s+)?(?:file|folder)?\s*(.+)$", q, re.I)
+    if m:
+        src = _find_file(m.group(1).strip()) or m.group(1).strip()
+        if not os.path.exists(src): return f"Couldn't find '{m.group(1).strip()}'."
+        try:
+            shutil.rmtree(src) if os.path.isdir(src) else os.remove(src)
+            return f"Deleted '{m.group(1).strip()}'."
+        except Exception as e: return f"Delete failed: {e}"
+
+    return "File command not understood. Try: find, list, rename, move, delete, or create folder."
+
+# ── System info ───────────────────────────────────────────────────────────────
+def system_info_command(query: str) -> str:
+    if not psutil_mod:
+        return "System info unavailable. Install psutil: pip install psutil"
+    q = query.lower()
+    info = []
+    if any(w in q for w in ["cpu","processor","system info","system information"]):
+        info.append(f"CPU: {psutil_mod.cpu_percent(interval=0.5)}% usage, {psutil_mod.cpu_count()} cores")
+    if any(w in q for w in ["ram","memory","system info","system information"]):
+        mem = psutil_mod.virtual_memory()
+        info.append(f"RAM: {mem.percent}% used ({mem.used//1024**3}GB / {mem.total//1024**3}GB)")
+    if any(w in q for w in ["disk","storage","system info","system information"]):
+        try:
+            disk = psutil_mod.disk_usage("/")
+            info.append(f"Disk: {disk.percent}% used ({disk.used//1024**3}GB / {disk.total//1024**3}GB)")
+        except Exception:
+            pass
+    if any(w in q for w in ["battery","system info","system information"]):
+        bat = psutil_mod.sensors_battery() if hasattr(psutil_mod, "sensors_battery") else None
+        if bat:
+            info.append(f"Battery: {bat.percent:.0f}% {'(charging)' if bat.power_plugged else '(on battery)'}")
+    if any(w in q for w in ["ip","network","system info","system information"]):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            info.append(f"IP: {s.getsockname()[0]}")
+            s.close()
+        except Exception:
+            info.append("IP: unable to determine")
+    if not info:
+        cpu = psutil_mod.cpu_percent(interval=0.5)
+        mem = psutil_mod.virtual_memory()
+        info = [f"CPU: {cpu}%", f"RAM: {mem.percent}% ({mem.used//1024**3}/{mem.total//1024**3}GB)"]
+    return "\n".join(info)
+
+# ── System control ────────────────────────────────────────────────────────────
+def system_control_command(query: str) -> str:
+    q = query.lower()
+
+    # Screenshot
+    if "screenshot" in q and "video" not in q:
+        try:
+            import mss
+            ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            path = os.path.join(HOME, "Desktop", f"tars_shot_{ts}.png")
+            with mss.mss() as sct:
+                sct.shot(output=path)
+            return f"Screenshot saved to Desktop as tars_shot_{ts}.png."
+        except ImportError:
+            try: subprocess.Popen(["snippingtool.exe"]); return "Snipping Tool opened."
+            except Exception: return "Install mss for screenshots: pip install mss"
+
+    # Recycle bin
+    if "recycle" in q:
+        try:
+            subprocess.run(["powershell", "-Command",
+                            "Clear-RecycleBin -Force -ErrorAction SilentlyContinue"],
+                           capture_output=True)
+            return "Recycle Bin emptied."
+        except Exception as e: return f"Failed: {e}"
+
+    # Temp files
+    if "temp" in q and "clear" in q:
+        temp = os.environ.get("TEMP", "C:\\Windows\\Temp")
+        cleared = 0
+        for f in os.listdir(temp):
+            try:
+                fp = os.path.join(temp, f)
+                if os.path.isfile(fp): os.remove(fp); cleared += 1
+            except Exception: pass
+        return f"Cleared {cleared} temp files."
+
+    # Kill process
+    m = re.search(r"(?:kill|close|end)\s+(?:process\s+|app\s+|task\s+)?(.+)$", q)
+    if m:
+        pname = m.group(1).strip()
+        try:
+            r = subprocess.run(["taskkill", "/F", "/IM", pname + ".exe"],
+                                capture_output=True, text=True)
+            return f"Closed {pname}." if r.returncode == 0 else f"Couldn't find {pname} running."
+        except Exception as e: return f"Failed: {e}"
+
+    # Power
+    power = {
+        "lock":      (["rundll32.exe","user32.dll,LockWorkStation"], "Locking your screen."),
+        "restart":   (["shutdown","/r","/t","0"],  "Restarting now."),
+        "shutdown":  (["shutdown","/s","/t","0"],  "Shutting down."),
+        "shut down": (["shutdown","/s","/t","0"],  "Shutting down."),
+        "hibernate": (["shutdown","/h"],            "Hibernating."),
+        "sleep":     (["rundll32.exe","powrprof.dll,SetSuspendState","0","1","0"], "Sleeping."),
+    }
+    for kw, (cmd, msg) in power.items():
+        if kw in q:
+            ok, err = _proc(cmd)
+            return msg if ok else f"Failed: {err}"
+
+    # Volume
+    if any(w in q for w in ["volume","mute","unmute"]):
+        if not AUDIO_AVAILABLE:
+            return "Volume control needs pycaw: pip install pycaw comtypes"
+        try:
+            devices = AudioUtilities.GetSpeakers()
+            iface   = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            vc      = iface.QueryInterface(IAudioEndpointVolume)
+            if "unmute" in q: vc.SetMute(0, None); return "Unmuted."
+            if "mute"   in q: vc.SetMute(1, None); return "Muted."
+            cur = vc.GetMasterVolumeLevelScalar()
+            pct_m = re.search(r"(\d+)\s*%?", q)
+            if pct_m:
+                nv = max(0.0, min(1.0, int(pct_m.group(1)) / 100))
+                vc.SetMasterVolumeLevelScalar(nv, None)
+                return f"Volume set to {int(nv*100)}%."
+            delta = 0.1 if any(w in q for w in ["up","increase","raise"]) else -0.1
+            nv = max(0.0, min(1.0, cur + delta))
+            vc.SetMasterVolumeLevelScalar(nv, None)
+            return f"Volume {'increased' if delta>0 else 'decreased'} to {int(nv*100)}%."
+        except Exception as e: return f"Volume error: {e}"
+
+    return "System command not recognised. Try: screenshot, volume up/down, lock, shutdown, kill [app]."
+
+# ── Web search / music / time / weather ──────────────────────────────────────
+def web_search_command(query: str) -> str:
+    m = re.search(r"(?:search|google|look up|bing)\s+(?:the web\s+)?(?:for\s+)?(.+)$", query, re.I)
+    term = m.group(1).strip() if m else re.sub(
+        r"^(search for|search the web for|search|google|look up|find on web|search online)\s*",
+        "", query.strip(), flags=re.I).strip()
+    if not term: return "What would you like me to search for?"
+    webbrowser.open(f"https://www.google.com/search?q={quote_plus(term)}")
+    return f"Searching Google for '{term}'."
+
+def play_music_command(query: str) -> str:
+    song = re.sub(r"^(play song|play music|play a song|play me|play)\s*", "", query.strip(), flags=re.I).strip()
+    if not song: return "What song or artist would you like to play?"
+    if _find_tp_exe(["Spotify.exe"]):
+        webbrowser.open(f"spotify:search:{quote_plus(song)}")
+        return f"Searching Spotify for '{song}'."
+    webbrowser.open(f"https://www.youtube.com/results?search_query={quote_plus(song)}")
+    return f"Searching YouTube for '{song}'."
+
+def time_date_command(query: str) -> str:
+    q = query.lower()
+    now = datetime.datetime.now()
+    if any(w in q for w in ["date","today","day","month","year"]):
+        return now.strftime("Today is %A, %B %d, %Y.")
+    return now.strftime("It's %I:%M %p.")
+
+def weather_command(query: str) -> str:
+    m = re.search(r"weather\s+(?:in\s+|for\s+|at\s+)?(.+)$", query, re.I)
+    city = m.group(1).strip() if m else "my city"
+    webbrowser.open(f"https://www.google.com/search?q=weather+{quote_plus(city)}")
+    return f"Opening weather for {city} in your browser."
+
+# ── Camera ────────────────────────────────────────────────────────────────────
+def camera_command(query: str) -> str:
+    if not cv2:
+        return "Camera unavailable. Install opencv-python: pip install opencv-python"
     try:
-        removed_task = tasks.pop(task_number - 1)
-        save_tasks(tasks)
-        completed_tasks_count += 1
-        return f"Task removed: {removed_task}"
-    except IndexError:
+        cap = cv2.VideoCapture(0)
+        if not cap.isOpened():
+            return "No camera detected. Please connect a webcam and try again."
+        time.sleep(0.8)          # warm-up
+        for _ in range(5):       # skip first few frames (exposure)
+            cap.read()
+        ret, frame = cap.read()
+        cap.release()
+        if not ret or frame is None:
+            return "Couldn't capture from camera. Try again."
+        ts   = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        pics = os.path.join(HOME, "Pictures")
+        os.makedirs(pics, exist_ok=True)
+        path = os.path.join(pics, f"tars_photo_{ts}.jpg")
+        cv2.imwrite(path, frame)
+        return f"Photo saved to Pictures as tars_photo_{ts}.jpg. [STICKER:happy]"
+    except Exception as e:
+        return f"Camera error: {e}"
+
+# ── Screen recording ──────────────────────────────────────────────────────────
+def start_recording_command() -> str:
+    global recording_active, _recording_thread
+    if recording_active:
+        return "Recording is already in progress."
+    try:
+        import mss as mss_mod
+        recording_active = True
+        ts   = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        vids = os.path.join(HOME, "Videos")
+        os.makedirs(vids, exist_ok=True)
+        out_path = os.path.join(vids, f"tars_recording_{ts}.mp4")
+
+        def _record():
+            frames = []
+            try:
+                with mss_mod.mss() as sct:
+                    monitor = sct.monitors[1]
+                    while recording_active:
+                        img = sct.grab(monitor)
+                        if np_mod is not None:
+                            frames.append(np_mod.array(img))
+                        time.sleep(1 / 10)   # 10 fps
+            finally:
+                if frames and cv2 and np_mod is not None:
+                    h, w = frames[0].shape[:2]
+                    writer = cv2.VideoWriter(
+                        out_path,
+                        cv2.VideoWriter_fourcc(*"mp4v"),
+                        10, (w, h),
+                    )
+                    for frm in frames:
+                        writer.write(cv2.cvtColor(frm, cv2.COLOR_BGRA2BGR))
+                    writer.release()
+
+        _recording_thread = threading.Thread(target=_record, daemon=True)
+        _recording_thread.start()
+        return "Screen recording started. Say 'stop recording' when done."
+    except ImportError:
+        recording_active = False
+        return "Screen recording needs mss and opencv-python: pip install mss opencv-python"
+    except Exception as e:
+        recording_active = False
+        return f"Recording failed: {e}"
+
+def stop_recording_command() -> str:
+    global recording_active
+    if not recording_active:
+        return "No recording in progress."
+    recording_active = False
+    return "Recording stopped and saved to your Videos folder."
+
+# ── Clipboard ─────────────────────────────────────────────────────────────────
+def clipboard_command(query: str) -> str:
+    q = query.lower()
+    try:
+        import tkinter as tk
+        root = tk.Tk(); root.withdraw()
+        if any(w in q for w in ["what","read","show","content"]):
+            content = root.clipboard_get()
+            root.destroy()
+            return f"Clipboard: {content[:300]}"
+        m = re.search(r"copy\s+(.+?)\s+to\s+clipboard", q)
+        if m:
+            text = m.group(1)
+            root.clipboard_clear(); root.clipboard_append(text)
+            root.update(); root.destroy()
+            return f"Copied '{text}' to clipboard."
+        root.destroy()
+        return "Clipboard ready."
+    except Exception as e:
+        return f"Clipboard error: {e}"
+
+# ── Tasks / reminders ─────────────────────────────────────────────────────────
+def task_reminder_command(query: str) -> str:
+    global completed_tasks_count, reminders_set_count
+    q = query.lower().strip()
+
+    if re.search(r"(add task|new task|create task)\b", q):
+        task = re.sub(r"^(add task|new task|create task)\s*", "", q).strip()
+        if not task: return "What task should I add?"
+        tasks = load_tasks(); tasks.append(task); save_tasks(tasks)
+        return f"Task added: '{task}'. You now have {len(tasks)} task(s)."
+
+    if re.search(r"(show tasks|list tasks|my tasks|to-?do)", q):
+        tasks = load_tasks()
+        if not tasks: return "TASKS_EMPTY: Your to-do list is empty!"
+        return "TASKS_LIST:" + "".join(f"{i}. {t}|" for i, t in enumerate(tasks, 1))
+
+    if re.search(r"(remove task|delete task|complete task)", q):
+        m = re.search(r"(\d+)", q)
+        if not m: return "Which task number? e.g. 'complete task 2'"
+        tasks = load_tasks(); idx = int(m.group(1)) - 1
+        if 0 <= idx < len(tasks):
+            removed = tasks.pop(idx); save_tasks(tasks)
+            completed_tasks_count += 1
+            return f"Completed: '{removed}'. Great work!"
         return "Invalid task number."
 
+    if re.search(r"(upcoming reminders|show reminders)", q):
+        if not daily_reminders: return "No daily reminders set."
+        return "Daily reminders:\n" + "\n".join(f"• {r['task']} at {r['time']}" for r in daily_reminders)
 
-def set_reminder(task, time):
+    if re.search(r"set daily reminder|daily reminder", q):
+        m = re.search(r"(?:for\s+)?(.+?)\s+at\s+(\d{1,2}):(\d{2})", q)
+        if m:
+            return _set_daily_reminder(m.group(1).strip(), int(m.group(2)), int(m.group(3)))
+        return "Please say: 'set daily reminder for [task] at HH:MM'."
+
+    if re.search(r"(set reminder|remind me|set alarm)", q):
+        m = re.search(r"(?:to\s+|for\s+)?(.+?)\s+in\s+(\d+)\s*(minute|min|hour|hr)", q)
+        m2 = re.search(r"in\s+(\d+)\s*(minute|min|hour|hr)", q)
+        if m and m2:
+            minutes = int(m2.group(1)) * (60 if "hour" in m2.group(2) or "hr" in m2.group(2) else 1)
+            return _set_reminder(m.group(1).strip(), minutes)
+        if m2:
+            minutes = int(m2.group(1)) * (60 if "hour" in m2.group(2) or "hr" in m2.group(2) else 1)
+            return _set_reminder("your task", minutes)
+        return "Say: 'remind me to [task] in [N] minutes'."
+
+    return "Task command unclear. Try: add task, show tasks, complete task 1, set reminder."
+
+def _set_reminder(task: str, minutes: int) -> str:
     global reminders_set_count
     reminders_set_count += 1
-    current_time = datetime.datetime.now()
-    reminder_time = current_time + datetime.timedelta(minutes=time)
+    at = datetime.datetime.now() + datetime.timedelta(minutes=minutes)
+    def _go():
+        while datetime.datetime.now() < at: time.sleep(1)
+        msg = f"Reminder: {task}"
+        _remember_notification(msg)
+        speak_text(msg)
+        try:
+            import winsound
+            for _ in range(3): winsound.Beep(1000, 400)
+        except Exception: pass
+    threading.Thread(target=_go, daemon=True).start()
+    return f"Got it! Reminding you about '{task}' in {minutes} minute{'s' if minutes!=1 else ''}."
 
-    def reminder():
-        import time as t
-        while True:
-            if datetime.datetime.now() >= reminder_time:
-                msg = f"⏰ REMINDER: {task}"
-                _remember_notification(msg)
-                print(f"*** REMINDER TRIGGERED: {task} ***")
-                if TTS_AVAILABLE and tts_engine:
-                    try:
-                        tts_engine.say(f"Reminder: {task}")
-                        tts_engine.runAndWait()
-                    except Exception:
-                        pass
-                try:
-                    import winsound
-                    for _ in range(5):
-                        winsound.Beep(1000, 500)
-                except Exception:
-                    pass
-                break
-            t.sleep(1)
-
-    threading.Thread(target=reminder, daemon=True).start()
-    return f"Alarm set for: {task} in {time} minutes."
-
-
-def set_volume(delta):
-    if not AUDIO_AVAILABLE:
-        return "Volume control not available on this system."
-    try:
-        devices = AudioUtilities.GetSpeakers()
-        interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-        volume = interface.QueryInterface(IAudioEndpointVolume)
-        current_volume = volume.GetMasterVolumeLevelScalar()
-        new_volume = max(0.0, min(1.0, current_volume + delta))
-        volume.SetMasterVolumeLevelScalar(new_volume, None)
-        return f"Volume set to {new_volume * 100:.0f}%"
-    except Exception as e:
-        return f"Could not change volume: {e}"
-
-
-def speak_text(text):
-    """Non-blocking TTS: ElevenLabs (premium) → pyttsx3 fallback."""
-    if not text:
-        return
-
-    # ── ElevenLabs (high-quality, streamed) ───────────────────────────────────
-    if elevenlabs_client is not None:
-        def _speak_eleven():
-            try:
-                audio_stream = elevenlabs_client.text_to_speech.convert(
-                    voice_id=ELEVENLABS_VOICE_ID,
-                    text=text,
-                    model_id="eleven_turbo_v2",
-                    output_format="mp3_44100_128",
-                )
-                audio_bytes = b"".join(audio_stream)
-                if not PYGAME_AVAILABLE:
-                    print("[ElevenLabs TTS] pygame not available, skipping playback")
-                    return
-                if not pygame.mixer.get_init():
-                    pygame.mixer.init(frequency=44100)
-                sound = pygame.mixer.Sound(io.BytesIO(audio_bytes))
-                sound.play()
-                while pygame.mixer.get_busy():
-                    import time
-                    time.sleep(0.05)
-            except Exception as e:
-                print(f"[ElevenLabs TTS] Error: {e}")
-                # Fallback to pyttsx3 if ElevenLabs fails
-                if TTS_AVAILABLE and tts_engine:
-                    try:
-                        tts_engine.say(text)
-                        tts_engine.runAndWait()
-                    except Exception as tts_err:
-                        print(f"[pyttsx3 TTS] Error: {tts_err}")
-
-        threading.Thread(target=_speak_eleven, daemon=True).start()
-        return
-
-    # ── pyttsx3 fallback ──────────────────────────────────────────────────────
-    if TTS_AVAILABLE and tts_engine:
-        def _speak():
-            try:
-                tts_engine.say(text)
-                tts_engine.runAndWait()
-            except Exception as e:
-                print(f"[pyttsx3 TTS] Error: {e}")
-
-        threading.Thread(target=_speak, daemon=True).start()
-def set_daily_reminder(task, hour, minute):
+def _set_daily_reminder(task: str, hour: int, minute: int) -> str:
     global reminders_set_count
     reminders_set_count += 1
-
-    def _run():
-        import time as t
+    daily_reminders.append({"task": task, "time": f"{hour:02d}:{minute:02d}"})
+    def _go():
         while True:
             now = datetime.datetime.now()
             if now.hour == hour and now.minute == minute and now.second < 5:
-                msg = f"📅 DAILY REMINDER: {task}"
+                msg = f"Daily reminder: {task}"
                 _remember_notification(msg)
-                speak_text(f"Daily reminder: {task}")
-                t.sleep(60)
-            t.sleep(4)
+                speak_text(msg)
+                time.sleep(60)
+            time.sleep(4)
+    threading.Thread(target=_go, daemon=True).start()
+    return f"Daily reminder set for '{task}' at {hour:02d}:{minute:02d}."
 
-    daily_reminders.append({"task": task, "time": f"{hour:02d}:{minute:02d}"})
-    threading.Thread(target=_run, daemon=True).start()
-    return f"Daily reminder set for {task} at {hour:02d}:{minute:02d} every day."
+# ── Notes ─────────────────────────────────────────────────────────────────────
+def notes_command(query: str) -> str:
+    q = query.lower().strip()
+    if re.search(r"(show|list|my)\s+notes?", q):
+        notes = load_notes()
+        if not notes: return "No notes saved yet."
+        return "Your notes:\n" + "\n".join(f"{i+1}. {n}" for i, n in enumerate(notes))
+    if re.search(r"(delete|clear|remove)\s+(all\s+)?notes?", q):
+        save_notes([]); return "All notes cleared."
+    m = re.search(r"delete note (\d+)", q)
+    if m:
+        notes = load_notes(); idx = int(m.group(1)) - 1
+        if 0 <= idx < len(notes):
+            removed = notes.pop(idx); save_notes(notes)
+            return f"Deleted note: '{removed}'"
+        return "Invalid note number."
+    note = re.sub(r"^(take a note|add note|save note|note this|remember this|note)\s*", "",
+                  query.strip(), flags=re.I).strip()
+    if note:
+        notes = load_notes(); notes.append(note); save_notes(notes)
+        return f"Note saved: '{note}'"
+    return "What would you like to note?"
 
-
-def get_bored_response():
-    prompt = (
-        "The user is bored. Give them ONE of these randomly: a fun fact, "
-        "a creative micro-challenge (under 5 minutes), a philosophical 1-liner, "
-        "or a silly would-you-rather. Keep it under 60 words and make it engaging."
-    )
-    return chat_with_gpt(prompt) + " [STICKER:bored]"
-
-
-def get_riddle():
-    return chat_with_gpt("Give me one short clever riddle with the answer at the end in parentheses.")
-
-
-def get_quiz():
-    return chat_with_gpt("Ask me one fun trivia question on any topic. Give 4 options A/B/C/D and reveal the answer.")
-
-
-def get_truth():
-    return chat_with_gpt("Give me one deep, thought-provoking truth or dare question for self-reflection.")
-
-
-def detect_mood(query):
+# ── Mood ──────────────────────────────────────────────────────────────────────
+def detect_mood(query: str):
     q = query.lower()
-    if any(w in q for w in ["sad", "crying", "depressed", "unhappy", "miserable"]):
-        return "sad"
-    if any(w in q for w in ["tired", "exhausted", "sleepy", "fatigue"]):
-        return "tired"
-    if any(w in q for w in ["stressed", "anxious", "overwhelmed", "pressure", "panic"]):
-        return "stressed"
-    if any(w in q for w in ["lonely", "alone", "no one", "nobody"]):
-        return "lonely"
-    if any(w in q for w in ["happy", "excited", "great", "awesome", "amazing", "fantastic"]):
-        return "happy"
+    mood_map = {
+        "sad":      ["sad","crying","depressed","unhappy","miserable","heartbroken"],
+        "tired":    ["tired","exhausted","sleepy","fatigue","drowsy"],
+        "stressed": ["stressed","anxious","overwhelmed","pressure","panic","worried","burnout","mentally exhausted"],
+        "lonely":   ["lonely","alone","no one","nobody","isolated"],
+        "bored":    ["bored","nothing to do","so bored"],
+        "angry":    ["angry","mad","furious","frustrated","annoyed","irritated"],
+        "happy":    ["happy","excited","great","awesome","amazing","fantastic","good","elated","wonderful"],
+    }
+    for mood, keywords in mood_map.items():
+        if any(kw in q for kw in keywords): return mood
     return None
 
-
-def mood_response(mood):
-    responses = {
-        "sad": ("I'm here for you 💙 It's okay to feel sad sometimes. Take a deep breath. "
-                "Would you like to talk about it, or shall I suggest something to lift your spirits? [STICKER:hug]",),
-        "tired": ("Rest is productive too! 🌙 You've been working hard. "
-                  "Try a 20-minute power nap or some light stretching. [STICKER:sleepy]",),
-        "stressed": ("Hey, pause for a second. 🌿 Take 3 slow deep breaths. "
-                     "You've handled tough things before — you can handle this too. [STICKER:calm]",),
-        "lonely": ("You're not alone — I'm right here! 🤗 "
-                   "Sometimes loneliness is just a signal to reconnect with yourself or someone you care about. [STICKER:hug]",),
-        "happy": ("That energy is CONTAGIOUS! 🎉 Keep riding that wave! [STICKER:happy]",),
-    }
+def mood_response(mood: str) -> str:
     mood_history.append({"mood": mood, "time": datetime.datetime.now().strftime("%H:%M")})
-    return responses.get(mood, ("I see you. Let me know how I can help! 💙",))[0]
+    responses = {
+        "sad":      "I hear you. It's okay to feel sad. Take it one breath at a time — I'm right here. [STICKER:hug]",
+        "tired":    "Your body is asking for rest. Try a 20-min power nap or close your eyes for a moment. [STICKER:sleepy]",
+        "stressed": "Take a pause. Try 3 slow deep breaths: in 4s, hold 4s, out 6s. You've got this. [STICKER:calm]",
+        "lonely":   "You're not alone — I'm right here. Reaching out to someone you trust helps a lot. [STICKER:hug]",
+        "bored":    "Boredom is creativity in disguise! Want a fun fact, a quiz, or a coding challenge? Just ask! [STICKER:bored]",
+        "angry":    "Take a moment. Step away, breathe, then decide. Your calmness is your superpower. [STICKER:calm]",
+        "happy":    "That energy is contagious! Ride that wave — what do you want to accomplish today? [STICKER:happy]",
+    }
+    return responses.get(mood, "I see you. What can I help you with?")
 
+# ── Entertainment ─────────────────────────────────────────────────────────────
+def entertainment_command(query: str) -> str:
+    q = query.lower()
+    if "riddle"      in q: return _ai("Give me one clever riddle. State it first, then reveal the answer.", max_tok=120) + " [STICKER:think]"
+    if "trivia" in q or "quiz" in q: return _ai("Give me one fun trivia question with 4 options A/B/C/D. Reveal the answer at the end.", max_tok=150) + " [STICKER:think]"
+    if "fun fact" in q or "random fact" in q: return _ai("Give me one surprising mind-blowing fact in 2 sentences.", max_tok=100) + " [STICKER:think]"
+    if "truth or dare" in q: return _ai("Give me one fun truth or dare prompt.", max_tok=80)
+    if "would you rather" in q: return _ai("Give me a creative 'Would you rather' dilemma in 1-2 sentences.", max_tok=80)
+    return _ai("Give me a fun brain teaser or challenge in under 60 words.", max_tok=100) + " [STICKER:bored]"
 
-def plan_my_day():
+# ── Code help / math ──────────────────────────────────────────────────────────
+def code_help_command(query: str) -> str:
+    return _ai(query, extra_sys="You are an expert programmer. Provide clean working code with brief explanation. Use code blocks.", smart=True, max_tok=500)
+
+def math_command(query: str) -> str:
+    expr = re.sub(r"(?:calculate|compute|what is|what's|solve|evaluate)\s*", "", query, flags=re.I).strip()
+    if re.match(r"^[\d\s\+\-\*\/\.\(\)\%\^]+$", expr.replace("**","^")):
+        try:
+            result = eval(expr.replace("^","**"), {"__builtins__": {}})
+            return f"{expr} = {result}"
+        except Exception: pass
+    return _ai(f"Calculate or answer: {query}", max_tok=100)
+
+# ── Planning / focus / suggestions ────────────────────────────────────────────
+def _plan_my_day() -> str:
     tasks = load_tasks()
-    task_str = ", ".join(tasks) if tasks else "no specific tasks"
-    prompt = (
-        f"Create a practical, motivating daily schedule for someone with these tasks: {task_str}. "
-        "Include wake-up time, work blocks, breaks, meals, exercise, and wind-down. "
-        "Use time slots (e.g., 7:00 AM - ...). Keep it under 200 words and energizing."
+    ts = ", ".join(tasks) if tasks else "no specific tasks"
+    h  = datetime.datetime.now().hour
+    tod = "morning" if h < 12 else "afternoon" if h < 17 else "evening"
+    return _ai(
+        f"It's {tod}. Create a realistic time-blocked daily schedule for tasks: {ts}. "
+        "Include breaks, meals, buffer time. Be specific with times.",
+        smart=True, max_tok=350,
     )
-    return "📅 Here's your personalized day plan:\n\n" + chat_with_gpt(prompt)
 
-
-def focus_mode_toggle():
+def _focus_toggle() -> str:
     global focus_mode_active
     focus_mode_active = not focus_mode_active
     if focus_mode_active:
         notifications.clear()
-        return ("🎯 FOCUS MODE ACTIVATED! Distractions cleared. "
-                "Starting a 25-minute Pomodoro session. You've got this! "
-                "I'll remind you when it's break time. [STICKER:focus]")
-    return "Focus mode deactivated. Welcome back! 😊 [STICKER:happy]"
+        return "Focus mode on. Notifications paused. 25-min Pomodoro started. Stay in the zone! [STICKER:focus]"
+    return "Focus mode off. Great session! Hydrate and keep going. [STICKER:happy]"
 
-
-def break_mode():
+def _break_mode() -> str:
     options = [
-        "🌱 Step outside for 5 minutes and notice 3 things around you.",
-        "💧 Drink a full glass of water and do 10 slow neck rolls.",
-        "🎵 Put on your favourite song and just vibe — no screens.",
-        "🧘 Try box breathing: inhale 4s, hold 4s, exhale 4s, hold 4s. Repeat 3x.",
-        "🚶 Take a short walk, even just around your room.",
+        "Stand up, stretch your neck and shoulders for 2 minutes, then do 10 jumping jacks. [STICKER:relax]",
+        "Get a glass of water. Look out a window for 60 seconds — rest your eyes. [STICKER:relax]",
+        "Box breathing: in 4s → hold 4s → out 4s → hold 4s. Repeat 4 times. Instant calm. [STICKER:calm]",
+        "Put on one song you love, close your eyes, and just listen. Nothing else. [STICKER:happy]",
+        "Take a 5-min walk outside. Even around your room counts. Movement = energy. [STICKER:relax]",
     ]
-    return random.choice(options) + " [STICKER:relax]"
+    return random.choice(options)
 
+def _smart_suggestion() -> str:
+    h = datetime.datetime.now().hour
+    if 6<=h<9:    pool=["Drink water before coffee — hydration jumpstarts your metabolism.","10 min of reading before checking your phone sets a calmer tone.","Write your top 3 priorities before anything else."]
+    elif 9<=h<12: pool=["Peak focus hours! Tackle your most important task now, not email.","Try the 2-minute rule: if it takes under 2 mins, do it now.","Deep work time — turn off notifications for 90 minutes."]
+    elif 12<=h<14:pool=["Balanced lunch: carbs + protein keeps energy steady all afternoon.","10-min post-lunch walk improves afternoon focus by 30%.","Consider a 20-min power nap if you're dragging."]
+    elif 14<=h<18:pool=["Afternoon slump? Green tea instead of coffee.","Review what you've done and update your task list.","Great time for meetings, calls, or collaborative work."]
+    elif 18<=h<21:pool=["Wind down: avoid intense work 2hrs before bed for better sleep.","Journal 3 wins from today — builds positive momentum.","Light exercise now significantly improves sleep quality."]
+    else:          pool=["Sleep before midnight — cortisol drops, growth hormone peaks.","Put your phone in another room for deeper sleep.","Progressive muscle relaxation: tense each muscle 10s then release."]
+    return random.choice(pool)
 
-def smart_suggestion():
-    hour = datetime.datetime.now().hour
-    if 6 <= hour < 9:
-        suggestions = [
-            "🌅 Morning tip: Drink water before coffee — it jumpstarts your metabolism!",
-            "📖 Try 10 minutes of reading before checking your phone.",
-            "🧘 A 5-minute stretch now sets a calm tone for the whole day.",
-        ]
-    elif 9 <= hour < 12:
-        suggestions = [
-            "💡 Peak focus hours! Tackle your hardest task now.",
-            "🎯 Try the 2-minute rule: if a task takes under 2 mins, do it now.",
-            "📝 Write down your top 3 priorities for today.",
-        ]
-    elif 12 <= hour < 14:
-        suggestions = [
-            "🥗 Eat a balanced lunch — your brain needs fuel!",
-            "🚶 A post-lunch walk improves afternoon focus by up to 25%.",
-            "😴 A 20-minute nap is scientifically proven to boost performance.",
-        ]
-    elif 14 <= hour < 18:
-        suggestions = [
-            "☕ Afternoon slump? Try green tea instead of another coffee.",
-            "📋 Review your task list — cross off what's done, plan what's left.",
-            "💬 This is a great time for collaboration or meetings.",
-        ]
-    elif 18 <= hour < 21:
-        suggestions = [
-            "🌇 Evening wind-down: avoid screens 1 hour before bed.",
-            "📓 Journal 3 things you accomplished today — celebrate progress!",
-            "🏃 Light exercise now improves sleep quality significantly.",
-        ]
-    else:
-        suggestions = [
-            "🌙 Late night? Try to sleep before 12 AM for optimal recovery.",
-            "📵 Put your phone in another room — deeper sleep guaranteed.",
-            "🧘 Progressive muscle relaxation helps you fall asleep faster.",
-        ]
-    return random.choice(suggestions)
+# ── Notifications ─────────────────────────────────────────────────────────────
+def _remember_notification(msg: str):
+    if not msg: return
+    notifications.append(msg)
+    notification_history.append(msg)
+    if len(notification_history) > MAX_NOTIF_HIST:
+        del notification_history[:-MAX_NOTIF_HIST]
 
+def _summarize_notifications() -> str:
+    recent = [x for x in notification_history[-5:] if x]
+    if not recent: return "No recent notifications yet."
+    return _ai("Briefly summarize these notifications in 2 sentences:\n• " + "\n• ".join(recent), max_tok=100)
 
-def suggest_related_tasks(new_task):
-    prompt = (
-        f"Someone just added this task: '{new_task}'. "
-        "Suggest 2-3 short, related sub-tasks or follow-up actions in bullet points. "
-        "Keep it concise and practical, under 60 words."
+def summarize_context_command() -> str:
+    if not last_context_text.strip():
+        return "Nothing to summarize yet. Try 'read my screen' first, then ask me to summarize."
+    return _ai(
+        "Summarize the following in 5 bullet points. Focus on key info, skip noise:\n\n" + last_context_text[:3000],
+        smart=True, max_tok=300,
     )
-    return chat_with_gpt(prompt)
 
+# ── Help ──────────────────────────────────────────────────────────────────────
+def help_command() -> str:
+    return (
+        "**T.A.R.S-D capabilities:**\n"
+        "🎙️ Voice: 'Hey Tars' wake word, continuous listening\n"
+        "📱 Apps: 'open [app/website/folder]'\n"
+        "🔍 Search: 'search for [anything]'\n"
+        "🎵 Music: 'play [song/artist]'\n"
+        "⏰ Tasks: 'add task', 'show tasks', 'set reminder'\n"
+        "📝 Notes: 'take a note', 'show notes'\n"
+        "🖥️ Screen: OCR, summarize, analyze screen\n"
+        "📸 Camera: 'take a photo' (needs webcam)\n"
+        "🎥 Record: 'start recording', 'stop recording'\n"
+        "💻 System: volume, screenshot, CPU/RAM info, kill process\n"
+        "🤖 AI: code help, math, trivia, mood support\n"
+        "📅 Planning: 'plan my day', 'focus mode'\n"
+        "Say anything naturally — I understand context!"
+    )
 
-def get_dashboard_stats():
+# ── Dashboard ─────────────────────────────────────────────────────────────────
+def get_dashboard_stats() -> dict:
     tasks = load_tasks()
+    cpu = psutil_mod.cpu_percent(interval=0.3) if psutil_mod else 0
+    ram = psutil_mod.virtual_memory().percent  if psutil_mod else 0
     return {
-        "total_tasks": len(tasks),
-        "completed_tasks": completed_tasks_count,
-        "reminders_set": reminders_set_count,
-        "focus_mode": focus_mode_active,
-        "daily_reminders": daily_reminders,
-        "mood_history": mood_history[-5:],
+        "total_tasks":      len(tasks),
+        "completed_tasks":  completed_tasks_count,
+        "reminders_set":    reminders_set_count,
+        "focus_mode":       focus_mode_active,
+        "daily_reminders":  daily_reminders,
+        "mood_history":     mood_history[-5:],
         "session_messages": len(session_memory) // 2,
+        "cpu_usage":        round(cpu, 1),
+        "ram_usage":        round(ram, 1),
+        "recording_active": recording_active,
+        "notes_count":      len(load_notes()),
     }
 
+# ── Wake word (Vosk -- free, offline) ─────────────────────────────────────────
+VOSK_MODEL_PATH = os.environ.get("VOSK_MODEL_PATH", "./vosk-model-small-en-us")
+_vosk_wake_active = False
+_vosk_thread      = None
 
-def _screen_intent_and_mode(query_stripped: str):
-    """Heuristic screen intent detection.
+def wakeword_status_dict() -> dict:
+    return {
+        "enabled":   bool(wakeword_enabled),
+        "listening": bool(wakeword_listening),
+        "available": bool(wakeword_engine is not None) or bool(vosk_mod and os.path.isdir(VOSK_MODEL_PATH)),
+    }
 
-    Returns:
-      (should_analyze: bool, mode: str)
+def _init_vosk_wakeword():
+    """Returns True if Vosk model is available."""
+    if not vosk_mod: return False
+    if not os.path.isdir(VOSK_MODEL_PATH):
+        print(f"[Vosk] Model not found at {VOSK_MODEL_PATH}. "
+              "Download from https://alphacephei.com/vosk/models (vosk-model-small-en-us)")
+        return False
+    return True
+
+def _vosk_wakeword_loop():
     """
-    q = query_stripped.lower().strip()
+    Offline wake word loop using Vosk STT.
+    Listens for 'hey tars' / 'tars' continuously.
+    When triggered: says 'Yes, I am listening', listens for command, executes it.
+    """
+    global wakeword_listening, wakeword_enabled
 
-    # Strong triggers
-    read_like = any(k in q for k in [
-        "read this",
-        "read the screen",
-        "read what's on",
-        "what does this say",
-        "what does it say",
-        "what does it say on",
-        "what does it say here",
-        "what's on my screen",
-        "whats on my screen",
-        "what is on my screen",
-        "what is on the screen",
-        "look at this",
-        "look at the screen",
-        "scan this",
-        "ocr",
-    ])
+    if not pyaudio_mod:
+        print("[Vosk Wake] pyaudio not installed.")
+        return
+    if not vosk_mod:
+        print("[Vosk Wake] vosk not installed.")
+        return
+    if not os.path.isdir(VOSK_MODEL_PATH):
+        print(f"[Vosk Wake] Model missing at {VOSK_MODEL_PATH}")
+        return
 
-    summarize_like = any(k in q for k in [
-        "summarize this",
-        "summarize this page",
-        "summarize page",
-        "summarize the page",
-        "describe this",
-        "describe the page",
-        "what is this page",
-        "what is shown",
-    ])
+    import json
+    vosk_mod.SetLogLevel(-1)  # suppress verbose logs
 
-    actions_like = any(k in q for k in [
-        "what should i do next",
-        "what do i do next",
-        "what do i do",
-        "what's next",
-        "what should be next",
-        "i'm stuck",
-        "im stuck",
-        "i am stuck",
-        "help me",
-        "help with this",
-        "how do i",
-        "how to",
-        "next steps",
-        "steps",
-        "action",
-        "actions",
-        "button",
-        "click",
-        "error",
-        "warning",
-        "failed",
-    ])
+    try:
+        from vosk import Model, KaldiRecognizer
+        model = Model(VOSK_MODEL_PATH)
+    except Exception as e:
+        print(f"[Vosk Wake] Model load failed: {e}")
+        return
 
-    full_analyze_like = any(k in q for k in [
-        "analyze my screen",
-        "analyze screen",
-        "analyze the screen",
-        "what's on my screen",
-        "whats on my screen",
-    ])
+    WAKE_PHRASES_VOSK = ["hey tars", "hey t a r s", "tars", "okay tars", "ok tars"]
+    RATE = 16000
 
-    if not (read_like or summarize_like or actions_like or full_analyze_like):
-        return (False, "ocr")
+    print("[Vosk Wake] Wake word listener started. Say 'Hey Tars' to activate.")
+    wakeword_listening = True
 
-    # Mode selection priority
-    if actions_like:
-        return (True, "analyze_actions")
-    if summarize_like:
-        return (True, "summarize")
-    # default readable text
-    return (True, "ocr")
+    try:
+        pa   = pyaudio_mod.PyAudio()
+        rec  = KaldiRecognizer(model, RATE)
+        stream = pa.open(format=pyaudio_mod.paInt16, channels=1,
+                         rate=RATE, input=True, frames_per_buffer=4096)
+        stream.start_stream()
 
+        while True:
+            with wakeword_lock:
+                if not wakeword_enabled: break
 
-def executeCommand(query):
-    global focus_mode_active
-    query_stripped = query.lower().strip()
+            data = stream.read(4096, exception_on_overflow=False)
+            if rec.AcceptWaveform(data):
+                result = json.loads(rec.Result())
+                text = result.get("text", "").lower().strip()
+                if not text: continue
 
-    should_analyze, inferred_mode = _screen_intent_and_mode(query_stripped)
-    if should_analyze:
-        # Return mode so frontend can run the right analysis immediately
-        return {"reply": "SCREEN_CAPTURE_REQUIRED", "mode": inferred_mode}
+                # Check for wake phrase
+                triggered = any(phrase in text for phrase in WAKE_PHRASES_VOSK)
+                if not triggered: continue
 
-    if "notification" in query_stripped and any(
-        phrase in query_stripped for phrase in ["summarize", "summary", "latest", "recent", "show"]
-    ):
+                print(f"[Vosk Wake] Triggered: '{text}'")
+                speak_text("Yes, I am listening.")
+                time.sleep(0.8)  # wait for TTS to start
+
+                # Listen for the actual command
+                command_text = _capture_stt_vosk(model, RATE, pa, max_seconds=8)
+                if command_text:
+                    print(f"[Vosk Wake] Command: '{command_text}'")
+                    result_data = handle_command(command_text)
+                    reply = result_data.get("reply", result_data) if isinstance(result_data, dict) else str(result_data)
+                    speak_text(reply)
+                else:
+                    speak_text("I didn't catch that. Please try again.")
+
+    except Exception as e:
+        print(f"[Vosk Wake] Error: {e}")
+    finally:
+        wakeword_listening = False
+        try: stream.stop_stream(); stream.close()
+        except Exception: pass
+        try: pa.terminate()
+        except Exception: pass
+
+def _capture_stt_vosk(model, rate, pa_instance, max_seconds=8) -> str:
+    """Capture and transcribe speech using Vosk (offline)."""
+    from vosk import KaldiRecognizer
+    import json
+    rec    = KaldiRecognizer(model, rate)
+    stream = pa_instance.open(format=pyaudio_mod.paInt16, channels=1,
+                               rate=rate, input=True, frames_per_buffer=4096)
+    stream.start_stream()
+    start  = time.time()
+    text   = ""
+    try:
+        while time.time() - start < max_seconds:
+            data = stream.read(4096, exception_on_overflow=False)
+            if rec.AcceptWaveform(data):
+                result = json.loads(rec.Result())
+                partial = result.get("text", "").strip()
+                if partial:
+                    text = partial
+                    break  # got a complete utterance
+    except Exception as e:
+        print(f"[Vosk STT] {e}")
+    finally:
+        try: stream.stop_stream(); stream.close()
+        except Exception: pass
+    # Final result
+    if not text:
+        fr = json.loads(rec.FinalResult())
+        text = fr.get("text","").strip()
+    return text
+
+def _capture_stt_google(max_seconds=8) -> str:
+    """Fallback: Google STT via speech_recognition (needs internet)."""
+    if not sr_mod: return ""
+    try:
+        r = sr_mod.Recognizer()
+        with sr_mod.Microphone() as src:
+            r.adjust_for_ambient_noise(src, duration=0.4)
+            audio = r.listen(src, timeout=max_seconds, phrase_time_limit=max_seconds)
+        return r.recognize_google(audio)
+    except Exception: return ""
+
+# Porcupine wake word (optional, better accuracy, requires paid key)
+def _init_porcupine():
+    global wakeword_engine
+    if wakeword_engine: return True
+    if not pvporcupine: return False
+    model_path = os.environ.get("WAKEWORD_MODEL_PATH","")
+    if not model_path or not os.path.exists(model_path): return False
+    try:
+        sensitivity = float(os.environ.get("WAKEWORD_SENSITIVITY","0.6"))
+        wakeword_engine = pvporcupine.create(keyword_paths=[model_path], sensitivities=[sensitivity])
+        print("[Porcupine] Wake word engine ready.")
+        return True
+    except Exception as e:
+        print(f"[Porcupine] {e}"); return False
+
+def _porcupine_loop():
+    global wakeword_listening, wakeword_engine
+    if not _init_porcupine(): return
+    if not pyaudio_mod: return
+    try:
+        pa     = pyaudio_mod.PyAudio()
+        stream = pa.open(rate=wakeword_engine.sample_rate, channels=1,
+                         format=pyaudio_mod.paInt16, input=True,
+                         frames_per_buffer=wakeword_engine.frame_length)
+        wakeword_listening = True
+        while True:
+            with wakeword_lock:
+                if not wakeword_enabled: break
+            pcm = stream.read(wakeword_engine.frame_length, exception_on_overflow=False)
+            if np_mod is not None:
+                import numpy as np
+                pcm16 = np.frombuffer(pcm, dtype=np.int16)
+                if wakeword_engine.process(pcm16) >= 0:
+                    speak_text("Yes, I am listening.")
+                    time.sleep(0.8)
+                    cmd = _capture_stt_google(8)
+                    if cmd:
+                        r = handle_command(cmd)
+                        speak_text(r.get("reply", r) if isinstance(r, dict) else str(r))
+                    else:
+                        speak_text("I didn't catch that.")
+    except Exception as e:
+        print(f"[Porcupine loop] {e}")
+    finally:
+        wakeword_listening = False
+        try: stream.stop_stream(); stream.close()
+        except Exception: pass
+        try: pa.terminate()
+        except Exception: pass
+
+def _start_wakeword():
+    global wakeword_thread
+    if wakeword_thread and wakeword_thread.is_alive(): return
+    # Prefer Porcupine if configured, else use Vosk (free offline)
+    if _init_porcupine():
+        target = _porcupine_loop
+        print("[Wake] Using Porcupine wake word engine.")
+    elif _init_vosk_wakeword():
+        target = _vosk_wakeword_loop
+        print("[Wake] Using Vosk (free offline) wake word engine.")
+    else:
+        print("[Wake] No wake word engine available. Using browser wake word only.")
+        return
+    wakeword_thread = threading.Thread(target=target, daemon=True)
+    wakeword_thread.start()
+
+# ── Screen analysis ───────────────────────────────────────────────────────────
+_easyocr_reader = None
+_easyocr_lock   = threading.Lock()
+
+def _get_ocr_reader():
+    global _easyocr_reader
+    with _easyocr_lock:
+        if _easyocr_reader is None and easyocr_mod:
+            _easyocr_reader = easyocr_mod.Reader(["en"], gpu=False, verbose=False)
+        return _easyocr_reader
+
+def _decode_data_url(data_url: str) -> io.BytesIO:
+    if not data_url or "," not in data_url:
+        raise ValueError("Invalid or missing imageDataUrl.")
+    header, b64 = data_url.split(",", 1)
+    if not header.lower().startswith("data:image/"):
+        raise ValueError("Unsupported image type.")
+    return io.BytesIO(base64.b64decode(b64))
+
+def _preprocess_ocr(img_bytes: bytes):
+    if not cv2 or not np_mod: return None
+    arr = np_mod.frombuffer(img_bytes, dtype=np_mod.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None: return None
+    if min(img.shape[:2]) < 900:
+        img = cv2.resize(img, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+    gray   = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray   = cv2.bilateralFilter(gray, 9, 75, 75)
+    thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 5)
+    return cv2.cvtColor(thresh, cv2.COLOR_GRAY2BGR)
+
+def _run_easyocr(img_bytes: bytes) -> str:
+    reader = _get_ocr_reader()
+    if not reader: return ""
+    proc = _preprocess_ocr(img_bytes)
+    results = reader.readtext(proc if proc is not None else img_bytes, detail=0, paragraph=True)
+    return "\n".join(str(t).strip() for t in results if str(t).strip())
+
+def _gpt4o_analyze(image_data_url: str, mode: str) -> dict:
+    global last_context_text
+    vc = get_openai_client()
+    if not vc: return {"used_vision": False}
+    prompts = {
+        "ocr":            "Extract ALL visible text from this screenshot. Preserve structure. Return only the text.",
+        "summarize":      "In 3-5 concise sentences, summarize the main content and purpose of this screen.",
+        "describe":       "Describe this screenshot: what app/website is shown, visible content, and layout.",
+        "analyze_actions":"Look at this screenshot and give the user a numbered list of clear specific next steps. Reference exact button names and UI elements you can see. Be actionable and brief.",
+    }
+    try:
+        resp = vc.chat.completions.create(
+            model="gpt-4o",
+            messages=[{"role":"user","content":[
+                {"type":"text","text":prompts.get(mode, prompts["describe"])},
+                {"type":"image_url","image_url":{"url":image_data_url,"detail":"high"}},
+            ]}], max_tokens=800,
+        )
+        result = resp.choices[0].message.content.strip()
+        last_context_text = result
+        return {"used_vision": True, "result": result}
+    except Exception as e:
+        print(f"[GPT-4o] {e}")
+        return {"used_vision": False}
+
+def _groq_analyze(ocr_text: str, mode: str) -> str:
+    global last_context_text
+    last_context_text = ocr_text
+    if not ocr_text.strip():
+        return "I couldn't detect any readable text on screen."
+    if mode == "ocr":
+        return ocr_text
+    intent_map = {
+        "summarize":      f"Summarize in 3-5 sentences:\n\n{ocr_text[:3000]}",
+        "describe":       f"Describe what is visible on this screen:\n\n{ocr_text[:3000]}",
+        "analyze_actions": f"Give the user step-by-step next actions based on this screen content:\n\n{ocr_text[:3000]}",
+    }
+    return _ai(intent_map.get(mode, intent_map["describe"]),
+               extra_sys="Analyze screen content. Be brief and actionable.",
+               smart=True, max_tok=400)
+
+# ── Main command pipeline ─────────────────────────────────────────────────────
+def handle_command(query: str):
+    global last_context_text
+    query = (query or "").strip()
+    if not query: return "I didn't catch that. Please try again."
+
+    intent = detect_intent(query)
+    q = query.lower()
+
+    if intent == "screen_analysis":
+        return {"reply": "SCREEN_CAPTURE_REQUIRED", "mode": "analyze_actions"}
+    if intent == "ocr":
+        return {"reply": "SCREEN_CAPTURE_REQUIRED", "mode": "ocr"}
+    if intent == "summarize_screen":
+        return {"reply": "SCREEN_CAPTURE_REQUIRED", "mode": "summarize"}
+    if intent == "summarize_context":
+        return summarize_context_command()
+    if intent == "camera":
+        return camera_command(query)
+    if intent == "start_recording":
+        return start_recording_command()
+    if intent == "stop_recording":
+        return stop_recording_command()
+    if intent == "system_info":
+        return system_info_command(query)
+    if intent == "clipboard":
+        return clipboard_command(query)
+    if intent == "notification_summary":
         return _summarize_notifications()
+    if intent == "file_management":
+        return file_management_command(query)
+    if intent == "open_app":
+        r = open_app_command(query)
+        if r: return r
+    if intent == "web_search":
+        return web_search_command(query)
+    if intent == "play_music":
+        return play_music_command(query)
+    if intent == "time_date":
+        return time_date_command(query)
+    if intent == "weather":
+        return weather_command(query)
+    if intent == "system_control":
+        return system_control_command(query)
+    if intent == "task_reminder":
+        return task_reminder_command(query)
+    if intent == "notes":
+        return notes_command(query)
+    if intent == "plan_day":
+        return _plan_my_day()
+    if intent == "focus_break":
+        return _break_mode() if any(w in q for w in ["break","take a break","need a break"]) else _focus_toggle()
+    if intent == "entertainment":
+        return entertainment_command(query)
+    if intent == "code_help":
+        return code_help_command(query)
+    if intent == "math":
+        return math_command(query)
+    if intent == "mood":
+        mood = detect_mood(q)
+        if mood: return mood_response(mood)
+    if intent == "suggestion":
+        return _smart_suggestion()
+    if intent == "dashboard":
+        s = get_dashboard_stats()
+        return f"DASHBOARD:{s['total_tasks']}:{s['completed_tasks']}:{s['reminders_set']}:{s['focus_mode']}"
+    if intent == "clear_chat":
+        session_memory.clear()
+        return "Conversation cleared. Fresh start! [STICKER:happy]"
+    if intent == "help":
+        return help_command()
 
-    file_management_result = _handle_file_management(query)
-    if file_management_result:
-        return file_management_result
+    # Bare domain
+    dm = re.search(r"\b([\w.-]+\.(com|org|net|io|dev|ai|co|in|uk|us))\b", q)
+    if dm:
+        url = "https://" + dm.group(1)
+        webbrowser.open(url)
+        return f"Opening {url}."
 
-    search_result = _handle_search_command(query)
-    if search_result:
-        return search_result
-
-    power_result = _handle_power_command(query_stripped)
-    if power_result:
-        return power_result
-
-    if any(phrase in query_stripped for phrase in ["what time", "the time", "current time", "time now"]):
-        return datetime.datetime.now().strftime("It's %I:%M %p.")
-
-    if any(phrase in query_stripped for phrase in ["what date", "the date", "today's date", "today date"]):
-        return datetime.datetime.now().strftime("Today is %A, %B %d, %Y.")
-
-    open_match = re.match(r"^(?:open|launch|start)\s+(.+)$", query.strip(), re.IGNORECASE)
-    if open_match:
-        open_target = open_match.group(1).strip()
-        if open_target.lower() not in {"focus mode", "break mode", "daily plan"}:
-            return _open_local_resource(open_target)
-
-    hard_triggers = [
-        "add task", "show tasks", "remove task", "set reminder", "set alarm",
-        "set daily reminder", "increase volume", "decrease volume", "i'm bored",
-        "im bored", "riddle", "quiz", "truth", "plan my day", "daily plan",
-        "focus mode", "break mode", "take a break", "suggest", "tip", "advice",
-        "dashboard", "stats", "how am i", "my mood", "play ", "who is the most beautiful",
-        "shutdown laptop", "restart laptop", "lock laptop", "quit", "exit", "bye",
-        "serendipity feed", "devils mode", "devil's mode", "the time", "the date", "open ",
-    ]
-
-    if not any(t in query_stripped for t in hard_triggers):
-        try:
-            action_prompt = (
-                "You are T.A.R.S-D. Decide whether the request can be handled by a local tool. "
-                "If yes, output ONLY a single JSON object with the schema exactly as specified. "
-                "If no, output general_chat.\n\n"
-                "Schema:\n"
-                "{\"action\":\"open_document\",\"payload\":{\"keywords\":[\"...\"]}}\n"
-                "{\"action\":\"add_task\",\"payload\":{\"task\":\"...\"}}\n"
-                "{\"action\":\"show_tasks\",\"payload\":{}}\n"
-                "{\"action\":\"set_reminder\",\"payload\":{\"task\":\"...\",\"minutes\":10}}\n"
-                "{\"action\":\"set_daily_reminder\",\"payload\":{\"task\":\"...\",\"hour\":9,\"minute\":30}}\n"
-                "{\"action\":\"general_chat\",\"payload\":{\"reply\":\"...\"}}\n\n"
-                "User request: " + query + "\n"
-            )
-            llm_text = chat_with_gpt(action_prompt)
-            parsed = action_parser(query, llm_text)
-            if parsed:
-                act = (parsed.get("type") or "").strip().lower()
-                payload = parsed.get("payload") or {}
-                if act == "open_document":
-                    return open_document_by_keywords(payload.get("keywords") or [])
-                if act == "add_task":
-                    return add_task(str(payload.get("task") or "").strip())
-                if act == "show_tasks":
-                    return show_tasks()
-                if act == "set_reminder":
-                    return set_reminder(
-                        str(payload.get("task") or "your scheduled alarm").strip(),
-                        int(payload.get("minutes") or 10),
-                    )
-                if act == "set_daily_reminder":
-                    return set_daily_reminder(
-                        str(payload.get("task") or "").strip(),
-                        int(payload.get("hour") or 9),
-                        int(payload.get("minute") or 0),
-                    )
-                if act == "general_chat":
-                    return str(payload.get("reply") or "Here you go!")
-        except Exception:
-            pass
-
-    mood = detect_mood(query_stripped)
+    # Mood check
+    mood = detect_mood(q)
     if mood and mood != "happy":
         return mood_response(mood)
 
-    if "add task" in query_stripped:
-        task = query_stripped.replace("add task", "").strip()
-        suggestion = suggest_related_tasks(task)
-        return add_task(task) + f"\n\n💡 Related tasks you might consider:\n{suggestion} [STICKER:think]"
+    # General AI
+    return _ai(query, smart=("explain" in q or "how does" in q or "what is" in q or len(query) > 80))
 
-    if "show tasks" in query_stripped or "to-do list" in query_stripped:
-        return show_tasks()
-
-    if "remove task" in query_stripped:
-        try:
-            return remove_task(int(query_stripped.split()[-1]))
-        except Exception:
-            return "Please specify the task number to remove."
-
-    if "set reminder" in query_stripped or "set alarm" in query_stripped:
-        match_task = re.search(r"set (?:reminder|alarm) for (.+?) in (\d+) minutes", query_stripped)
-        match_no_task = re.search(r"set (?:reminder|alarm) in (\d+) minutes", query_stripped)
-        if match_task:
-            return set_reminder(match_task.group(1).strip(), int(match_task.group(2)))
-        if match_no_task:
-            return set_reminder("your scheduled alarm", int(match_no_task.group(1)))
-        return "Say 'set alarm in 10 minutes' or 'set reminder for meeting in 10 minutes'."
-
-    if "set daily reminder" in query_stripped:
-        match = re.search(r"set daily reminder for (.+?) at (\d+):(\d+)", query_stripped)
-        if match:
-            return set_daily_reminder(match.group(1).strip(), int(match.group(2)), int(match.group(3)))
-        return "Please say: 'set daily reminder for [task] at HH:MM'"
-
-    if "increase volume" in query_stripped:
-        return set_volume(0.1)
-    if "decrease volume" in query_stripped:
-        return set_volume(-0.1)
-
-    if "i'm bored" in query_stripped or "im bored" in query_stripped or query_stripped == "bored":
-        return get_bored_response()
-
-    if "riddle" in query_stripped:
-        return get_riddle() + " [STICKER:think]"
-    if "quiz" in query_stripped or "trivia" in query_stripped:
-        return get_quiz() + " [STICKER:think]"
-    if "truth" in query_stripped and "dare" not in query_stripped:
-        return get_truth()
-
-    if "plan my day" in query_stripped or "daily plan" in query_stripped:
-        return plan_my_day() + " [STICKER:plan]"
-
-    if "focus mode" in query_stripped:
-        return focus_mode_toggle()
-
-    if "break mode" in query_stripped or "take a break" in query_stripped:
-        return break_mode()
-
-    if "suggest" in query_stripped or "tip" in query_stripped or "advice" in query_stripped:
-        return smart_suggestion()
-
-    if "dashboard" in query_stripped or "stats" in query_stripped:
-        s = get_dashboard_stats()
-        return f"DASHBOARD:{s['total_tasks']}:{s['completed_tasks']}:{s['reminders_set']}:{s['focus_mode']}"
-
-    if "how am i" in query_stripped or "my mood" in query_stripped:
-        if mood_history:
-            last = mood_history[-1]
-            return f"Last detected mood: {last['mood']} at {last['time']}. Want to talk about how you're feeling?"
-        return "I haven't detected any mood signals yet. Tell me how you're feeling! 😊"
-
-    if "play stone paper scissors" in query_stripped:
-        choices = ["stone", "paper", "scissors"]
-        assistant_choice = random.choice(choices)
-        return f"Let's play! I chose {assistant_choice}. What's your move? [STICKER:game]"
-
-    if query_stripped.startswith("play ") and "stone paper scissors" not in query_stripped:
-        song = query_stripped.replace("play ", "", 1).strip()
-        search_query = quote_plus(song)
-        webbrowser.open(f"https://www.youtube.com/results?search_query={search_query}")
-        return f"Searching YouTube for {song}. 🎵 [STICKER:music]"
-
-    if ".com" in query_stripped:
-        website = query_stripped.split()[-1]
-        if not website.startswith("http://") and not website.startswith("https://"):
-            website = "https://" + website
-        webbrowser.open(website)
-        return f"Opening {website} in browser. 🌐"
-
-    # fallback
-    return chat_with_gpt(query)
-
-
+# ── Flask routes ──────────────────────────────────────────────────────────────
 @app.route("/")
 def index():
-    frontend_url = os.environ.get("FRONTEND_URL", "http://127.0.0.1:3000").rstrip("/")
-    return f"""
-<!doctype html>
-<html>
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>T.A.R.S-D Backend</title>
-    <style>
-body{{font-family:system-ui,Arial,sans-serif;margin:0;min-height:100vh;color:#e5e7eb;background:#0b1220;display:grid;place-items:center}}
-      .card{{max-width:720px;margin:24px;padding:28px;border-radius:24px;background:rgba(15,23,42,0.9);border:1px solid rgba(148,163,184,0.18);box-shadow:0 24px 80px rgba(0,0,0,0.35)}}
-      h1{{margin:0 0 8px;font-size:1.8rem}}
-      p{{margin:0 0 16px;line-height:1.6;color:#cbd5e1}}
-      code{{background:rgba(255,255,255,0.08);padding:2px 6px;border-radius:8px}}
-      a{{color:#7dd3fc}}
-      ul{{margin:16px 0 0;padding-left:20px;color:#cbd5e1}}
-      li{{margin:8px 0}}
-      .wrap{{display:none}}
-    </style>
-  </head>
-  <body>
-    <div class="card">
-      <h1>T.A.R.S-D backend is running</h1>
-      <p>
-        Start the Next frontend separately, then open
-        <a href="{frontend_url}" target="_blank" rel="noreferrer">{frontend_url}</a>.
-      </p>
-      <p>
-        Backend APIs are available here, including <code>/api/command</code>,
-        <code>/api/wake_status</code>, <code>/api/wake_toggle</code>,
-        <code>/api/dashboard</code>, and <code>/api/screen/analyze</code>.
-      </p>
-      <ul>
-        <li>Frontend dev: <code>cd frontend && npm run dev</code></li>
-        <li>Backend dev: <code>python app.py</code></li>
-      </ul>
-    </div>
-    <div class="wrap">
-      <div style="margin-bottom:12px;font-weight:700;">Loading updated UI…</div>
-      <iframe src="http://127.0.0.1:3000" title="T.A.R.S-D UI"></iframe>
-    </div>
-  </body>
-</html>
-"""
-
-
+    fe = os.environ.get("FRONTEND_URL","http://127.0.0.1:3000").rstrip("/")
+    return f"""<!doctype html><html><head><meta charset="utf-8"/><title>T.A.R.S-D</title>
+<style>body{{font-family:system-ui,sans-serif;background:#080e1a;color:#e2e8f0;
+display:grid;place-items:center;min-height:100vh;margin:0}}
+.c{{max-width:700px;margin:24px;padding:32px;border-radius:20px;
+background:rgba(15,23,42,.95);border:1px solid rgba(99,179,237,.2)}}
+h1{{margin:0 0 12px;font-size:1.6rem;color:#7dd3fc}}
+p,li{{color:#94a3b8;line-height:1.7}}code{{background:rgba(255,255,255,.08);
+padding:2px 8px;border-radius:5px}}a{{color:#7dd3fc}}
+.badge{{display:inline-block;padding:2px 10px;border-radius:12px;font-size:.75rem;
+margin:2px;background:rgba(79,172,254,.15);border:1px solid rgba(79,172,254,.3);color:#7dd3fc}}
+</style></head><body><div class="c">
+<h1>🤖 T.A.R.S-D Backend Running</h1>
+<p>Frontend: <a href="{fe}">{fe}</a></p>
+<p><strong>Active:</strong><br>
+<span class="badge">STT (Vosk/Google)</span><span class="badge">TTS</span>
+<span class="badge">OCR (EasyOCR)</span><span class="badge">GPT-4o Vision</span>
+<span class="badge">Camera (OpenCV)</span><span class="badge">Recording (mss)</span>
+<span class="badge">File Management</span><span class="badge">System Control</span>
+<span class="badge">Tasks & Notes</span><span class="badge">Wake Word</span>
+<span class="badge">Groq AI</span>
+</p>
+<p>Backend: <code>python app.py</code> &nbsp;|&nbsp; Frontend: <code>npm run dev</code></p>
+</div></body></html>"""
 
 @app.route("/api/command", methods=["POST"])
 def command():
-    data = request.get_json() or {}
+    data  = request.get_json(silent=True) or {}
     query = str(data.get("query") or data.get("message") or "").strip()
-    if not query:
-        return jsonify({"reply": "I didn't catch that."})
-
-    result = executeCommand(query)
-    if isinstance(result, dict):
-        return jsonify(result)
-
-    return jsonify({"reply": result})
-
+    if not query: return jsonify({"reply":"I didn't catch that."})
+    try:
+        result = handle_command(query)
+        return jsonify(result if isinstance(result, dict) else {"reply": result})
+    except Exception as e:
+        print(f"[command] {traceback.format_exc()}")
+        return jsonify({"reply": f"Something went wrong: {e}"}), 500
 
 @app.route("/api/wake_toggle", methods=["POST"])
 def wake_toggle():
     global wakeword_enabled
-    data = request.get_json(silent=True) or {}
+    data    = request.get_json(silent=True) or {}
     enabled = data.get("enabled")
     with wakeword_lock:
         wakeword_enabled = (not wakeword_enabled) if enabled is None else bool(enabled)
-    return jsonify({"status": "ok", **wakeword_status()})
-
+    return jsonify({"status":"ok", **wakeword_status_dict()})
 
 @app.route("/api/wake_status", methods=["GET"])
 def wake_status_api():
-    return jsonify(wakeword_status())
+    return jsonify(wakeword_status_dict())
 
-
+@app.route("/api/notifications", methods=["GET"])
 @app.route("/get_notifications", methods=["GET"])
 def get_notifications():
     global notifications
-    if focus_mode_active:
-        return jsonify({"notifications": []})
-    current = notifications.copy()
-    notifications.clear()
-    return jsonify({"notifications": current})
-
+    if focus_mode_active: return jsonify({"notifications":[]})
+    cur = notifications.copy(); notifications.clear()
+    return jsonify({"notifications": cur})
 
 @app.route("/notify", methods=["POST"])
 def notify():
-    data = request.get_json() or {}
-    msg = data.get("message", "")
-    if msg:
-        _remember_notification(msg)
-    return jsonify({"status": "ok"})
-
+    msg = (request.get_json(silent=True) or {}).get("message","")
+    if msg: _remember_notification(msg)
+    return jsonify({"status":"ok"})
 
 @app.route("/api/dashboard", methods=["GET"])
 def dashboard_api():
     return jsonify(get_dashboard_stats())
 
-
-def _decode_data_url_to_image(data_url: str) -> io.BytesIO:
-    if not data_url or not isinstance(data_url, str):
-        raise ValueError("Missing imageDataUrl")
-    if "," not in data_url:
-        raise ValueError("Invalid imageDataUrl")
-    header, b64 = data_url.split(",", 1)
-    if not header.lower().startswith("data:image/"):
-        raise ValueError("Unsupported image header")
-    raw = base64.b64decode(b64)
-    return io.BytesIO(raw)
-
-
-# ─── OCR (EasyOCR) helpers ───────────────────────────────────────────────────
-
-_easyocr_reader = None
-_easyocr_reader_lock = threading.Lock()
-
-
-def _get_easyocr_reader():
-    """Cached EasyOCR reader."""
-    global _easyocr_reader
-    with _easyocr_reader_lock:
-        if _easyocr_reader is not None:
-            return _easyocr_reader
-        import easyocr
-        _easyocr_reader = easyocr.Reader(["en"], gpu=False)
-        return _easyocr_reader
-
-
-def _preprocess_for_ocr(img_bgr):
-    """Lightweight preprocessing for UI screenshots."""
-    import cv2
-
-    img = img_bgr
-    h, w = img.shape[:2]
-
-    scale = 1.5 if min(h, w) < 900 else 1.0
-    if scale != 1.0:
-        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    gray = cv2.bilateralFilter(gray, 9, 75, 75)
-
-    thr = cv2.adaptiveThreshold(
-        gray, 255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY,
-        31, 5
-    )
-    return thr
-
-
-def _run_ocr_easyocr(image_bytes: bytes) -> str:
-    import numpy as np
-    import cv2
-
-    arr = np.frombuffer(image_bytes, dtype=np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    if img is None:
-        raise ValueError("Could not decode image")
-
-    reader = _get_easyocr_reader()
-
-    processed = _preprocess_for_ocr(img)
-    if len(processed.shape) == 2:
-        processed = cv2.cvtColor(processed, cv2.COLOR_GRAY2BGR)
-
-    results = reader.readtext(processed, detail=0, paragraph=True)
-    text = "\n".join([str(t).strip() for t in results if str(t).strip()])
-    return text.strip()
-
-
-def _summarize_text_groq(text: str, intent: str) -> str:
-    if not text.strip():
-        return "No readable text detected."
-    if client is None:
-        if "step-by-step" in intent.lower() or "safe guidance" in intent.lower():
-            return (
-                "I found text on the screen. Review the visible buttons or fields in this order:\n"
-                f"{_local_text_summary(text, max_lines=6)}"
-            )
-        return _local_text_summary(text, max_lines=6)
-    prompt = (
-        "You are T.A.R.S-D. Provide a concise, accurate response. "
-        "User intent: " + intent + "\n\n" +
-        "TEXT (may be noisy OCR):\n" + (text or "")
-    )
-    return chat_with_gpt(prompt)
-
-
-def _analyze_screen_with_gpt4o(image_data_url: str, mode: str) -> dict:
-    """Use GPT-4o vision to analyze the screen image directly (no OCR needed)."""
-    if openai_client is None:
-        return {"used_vision": False}
-
-    mode_prompts = {
-        "ocr": (
-            "Extract ALL visible text from this screenshot exactly as it appears. "
-            "Preserve structure (headings, lists, code). Return only the extracted text."
-        ),
-        "summarize": (
-            "Summarize what is shown on this screen in 3-5 concise sentences. "
-            "Focus on the main content, purpose, and key information visible."
-        ),
-        "describe": (
-            "Describe this screenshot in detail: what application/website is shown, "
-            "what content is visible, and the overall layout."
-        ),
-        "analyze_actions": (
-            "You are T.A.R.S-D, an AI assistant. Look at this screenshot and provide "
-            "clear, actionable next steps for the user. Identify any errors, warnings, "
-            "or important UI elements. Give a numbered checklist of what to do next. "
-            "Be specific about button names and fields you can see."
-        ),
-    }
-
-    prompt = mode_prompts.get(mode, mode_prompts["describe"])
-
-    try:
-        response = openai_client.chat.completions.create(
-            model="gpt-4o",
-            messages=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": image_data_url,
-                                "detail": "high",
-                            },
-                        },
-                    ],
-                }
-            ],
-            max_tokens=1024,
-        )
-        result = response.choices[0].message.content.strip()
-        return {"used_vision": True, "result": result}
-    except Exception as e:
-        print(f"[GPT-4o Vision] Error: {e}")
-        return {"used_vision": False, "error": str(e)}
-
 @app.route("/api/screen/analyze", methods=["POST"])
 def screen_analyze():
-    payload = request.get_json(silent=True) or {}
-    image_data_url = payload.get("imageDataUrl")
-    mode = str(payload.get("mode") or "ocr").strip().lower()
-
+    global last_context_text
+    payload        = request.get_json(silent=True) or {}
+    image_data_url = payload.get("imageDataUrl","")
+    mode           = str(payload.get("mode","ocr")).strip().lower()
     try:
-        image_io = _decode_data_url_to_image(image_data_url)
-        image_bytes = image_io.getvalue()
-
-        # ── Try GPT-4o vision first (best quality) ────────────────────────────
-        vision_result = _analyze_screen_with_gpt4o(image_data_url, mode)
-        if vision_result.get("used_vision"):
-            result_text = vision_result["result"]
-            # Still run OCR for the preview panel (lightweight)
-            ocr_text = ""
-            try:
-                ocr_text = _run_ocr_easyocr(image_bytes)
-            except Exception:
-                pass
-            return jsonify({"mode": mode, "ocrText": ocr_text, "resultText": result_text, "engine": "gpt-4o"})
-
-        # ── Fallback: EasyOCR + Groq ──────────────────────────────────────────
-        ocr_text = ""
-        if mode in {"ocr", "summarize", "describe", "analyze_actions", "actions"}:
-            ocr_text = _run_ocr_easyocr(image_bytes)
-
-        if mode == "ocr":
-            result_text = ocr_text or "No readable text detected."
-        elif mode == "describe":
-            result_text = (
-                "I can't do full vision captioning locally. "
-                "Here is the text I detected:\n\n" + (ocr_text or "No readable text detected.")
-            )
-        elif mode == "summarize":
-            result_text = _summarize_text_groq(ocr_text or "", "Summarize the page shown.")
-        elif mode in {"analyze_actions", "actions"}:
-            instruction = (
-                "The user wants screen assistance. "
-                "Given the OCR text, provide step-by-step SAFE guidance on what to do next. "
-                "Do NOT claim you can click or control the computer. "
-                "If you can infer buttons/fields, mention them by their text exactly as seen. "
-                "Keep it short and actionable with a quick checklist."
-            )
-            result_text = _summarize_text_groq(ocr_text or "", instruction)
-        else:
-            result_text = "Unknown mode. Use: ocr | summarize | describe | analyze_actions."
-
-        return jsonify({"mode": mode, "ocrText": ocr_text, "resultText": result_text, "engine": "easyocr+groq"})
+        img_bytes = _decode_data_url(image_data_url).getvalue()
+        vision    = _gpt4o_analyze(image_data_url, mode)
+        if vision.get("used_vision"):
+            return jsonify({"mode":mode,"ocrText":"","resultText":vision["result"],"engine":"gpt-4o"})
+        ocr  = _run_easyocr(img_bytes) if easyocr_mod else ""
+        if ocr: last_context_text = ocr
+        result = _groq_analyze(ocr, mode)
+        return jsonify({"mode":mode,"ocrText":ocr if mode=="ocr" else "","resultText":result,"engine":"easyocr+groq"})
     except Exception as e:
-        return jsonify({"error": str(e), "mode": mode}), 400
+        print(f"[screen_analyze] {traceback.format_exc()}")
+        return jsonify({"error":str(e),"mode":mode}), 400
 
-@app.route("/api/voice_listen", methods=["POST"])
-def voice_listen():
-    """Server-side voice capture (optional).
+@app.route("/api/camera/capture", methods=["POST"])
+def camera_capture():
+    return jsonify({"reply": camera_command("take a photo")})
 
-    Note: the UI currently uses browser SpeechRecognition, not this endpoint.
-    Keeping this route makes the backend usable for alternate clients.
-    """
-    if not SR_AVAILABLE:
-        return jsonify({"reply": "Speech recognition not available on this server."})
-    try:
-        recognizer = sr.Recognizer()
-        with sr.Microphone() as source:
-            recognizer.adjust_for_ambient_noise(source, duration=0.5)
-            audio = recognizer.listen(source, timeout=5)
-        text = recognizer.recognize_google(audio)
-        result = executeCommand(text)
-        if isinstance(result, dict):
-            return jsonify({"transcript": text, **result})
-        return jsonify({"transcript": text, "reply": result})
-    except sr.WaitTimeoutError:
-        return jsonify({"reply": "No speech detected. Try again.", "transcript": ""})
-    except sr.UnknownValueError:
-        return jsonify({"reply": "I couldn't understand that. Please speak clearly.", "transcript": ""})
-    except Exception as e:
-        return jsonify({"reply": f"Voice error: {str(e)}", "transcript": ""})
+@app.route("/api/recording/start", methods=["POST"])
+def recording_start():
+    return jsonify({"reply": start_recording_command()})
 
+@app.route("/api/recording/stop", methods=["POST"])
+def recording_stop():
+    return jsonify({"reply": stop_recording_command()})
 
-def _ensure_wakeword_thread_started():
-    global wakeword_thread
-    if wakeword_thread is not None and wakeword_thread.is_alive():
-        return
-    wakeword_thread = threading.Thread(target=_wakeword_loop, daemon=True)
-    wakeword_thread.start()
+@app.route("/api/system/info", methods=["GET"])
+def system_info_route():
+    return jsonify({"reply": system_info_command("system info"), "stats": get_dashboard_stats()})
 
+@app.route("/api/tts", methods=["POST"])
+def tts_api():
+    text = (request.get_json(silent=True) or {}).get("text","")
+    if text: speak_text(text); return jsonify({"status":"speaking"})
+    return jsonify({"status":"no text"}), 400
 
+@app.route("/api/stt", methods=["POST"])
+def stt_api():
+    """Server-side STT using Vosk (offline) or Google (fallback)."""
+    if vosk_mod and os.path.isdir(VOSK_MODEL_PATH):
+        # Use Vosk inline (simpler path without separate recording stream)
+        transcript = _capture_stt_google(8)   # still Google for one-shot API call
+    elif sr_mod:
+        transcript = _capture_stt_google(8)
+    else:
+        return jsonify({"reply":"STT unavailable on server.","transcript":""})
+    if not transcript:
+        return jsonify({"reply":"No speech detected.","transcript":""})
+    result = handle_command(transcript)
+    if isinstance(result, dict):
+        return jsonify({"transcript": transcript, **result})
+    return jsonify({"transcript": transcript, "reply": result})
+
+@app.route("/api/notes", methods=["GET"])
+def notes_api():
+    return jsonify({"notes": load_notes()})
+
+@app.route("/api/tasks", methods=["GET"])
+def tasks_api():
+    return jsonify({"tasks": load_tasks()})
+
+@app.route("/api/clear_memory", methods=["POST"])
+def clear_memory():
+    session_memory.clear()
+    return jsonify({"status":"ok","message":"Memory cleared."})
+
+# ── Startup ───────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    _ensure_wakeword_thread_started()
-    backend_port = int(os.environ.get("BACKEND_PORT", "5000"))
-    print("==================================")
-    print("T.A.R.S-D Web Server Running!")
-    print(f"Open http://127.0.0.1:{backend_port} in your browser")
-    print("==================================")
-    app.run(host="0.0.0.0", port=backend_port, debug=False)
+    if os.environ.get("ENABLE_BACKEND_WAKEWORD","true").lower() == "true":
+        _start_wakeword()
+
+    port = int(os.environ.get("BACKEND_PORT","5000"))
+    print("="*52)
+    print("  T.A.R.S-D  --  Multi-Modal Agentic AI Assistant")
+    print(f"  Backend : http://127.0.0.1:{port}")
+    print(f"  Groq AI : {'Ready' if groq_client else 'No key -- set GROQ_API_KEY'}")
+    print(f"  TTS     : {'ElevenLabs' if elevenlabs_client else 'pyttsx3' if TTS_AVAILABLE else 'Unavailable'}")
+    print(f"  Camera  : {'OpenCV ready' if cv2 else 'pip install opencv-python'}")
+    print(f"  psutil  : {'Ready' if psutil_mod else 'pip install psutil'}")
+    print(f"  Vosk    : {'Ready -- offline wake word' if vosk_mod and os.path.isdir(VOSK_MODEL_PATH) else 'Optional -- see README'}")
+    print("="*52)
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True)

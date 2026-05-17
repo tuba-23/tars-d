@@ -51,24 +51,7 @@ The report is organized into chapters covering literature survey, domain overvie
 
 ## 2. Literature Survey
 
-### 2.1 Text Mining and Machine Learning
-
-Text mining techniques enable the extraction of meaningful patterns from unstructured text data. Machine learning models power the intelligent decision-making capabilities of the assistant.
-
-### 2.2 Natural Language Processing
-
-NLP techniques are used for:
-- Command intent detection
-- Entity extraction
-- Context-aware responses
-
-### 2.3 Sentiment Analysis
-
-Mood detection helps provide empathetic responses based on user sentiment.
-
-### 2.4 Integration of These Domains in T.A.R.S-D
-
-The system integrates all these domains to provide a cohesive assistant experience.
+### e.
 
 ## 3. About Domain
 
@@ -89,7 +72,24 @@ Mood detection provides context-aware responses.
 
 ### 3.4 Integration of These Domains in T.A.R.S-D
 
-All domains work together to create a comprehensive assistant.
+All domains work together to create a comprehensive assistant.2.1 Text Mining and Machine Learning
+
+Text mining techniques enable the extraction of meaningful patterns from unstructured text data. Machine learning models power the intelligent decision-making capabilities of the assistant.
+
+### 2.2 Natural Language Processing
+
+NLP techniques are used for:
+- Command intent detection
+- Entity extraction
+- Context-aware responses
+
+### 2.3 Sentiment Analysis
+
+Mood detection helps provide empathetic responses based on user sentiment.
+
+### 2.4 Integration of These Domains in T.A.R.S-D
+
+The system integrates all these domains to provide a cohesive assistant experience
 
 ## 4. Methodology
 
